@@ -1,2 +1,49 @@
-# tessera
-Tessera is a multi-tenant workspace, project, and task management platform built with React, Go, and PostgreSQL. Every team gets an isolated workspace with roles, permissions, projects, and tasks — powered by a fast, API-first Go backend.
+# Tessera
+
+### Many spaces. One picture.
+
+[![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)](https://react.dev)
+[![Go](https://img.shields.io/badge/Go-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Status](https://img.shields.io/badge/status-early%20development-orange)]()
+
+Tessera is a multi-tenant workspace, project, and task management platform.
+Give every team an isolated workspace, organize projects and tasks, and run
+everything from one place — with roles, permissions, and a clean API-first
+foundation.
+
+Built with **React** on the frontend, **Go** on the backend, and **PostgreSQL**
+for durable, relational data.
+
+## Why Tessera
+
+- **Multi-tenant by design** — every workspace is isolated, with its own
+  members, roles, and data boundaries.
+- **Workspaces → Projects → Tasks** — a hierarchy that scales from a single
+  team to an entire organization.
+- **Roles & permissions** — owner, admin, member, and guest access per workspace.
+- **API-first** — a clean Go API that supports the web app today and mobile,
+  bots, and integrations tomorrow.
+- **Fast, focused UI** — built for daily use, not configuration.
+
+## Stack
+
+| Layer | Technology |
+| --- | --- |
+| Frontend | React + TypeScript |
+| Backend | Go (REST API) |
+| Database | PostgreSQL |
+| Auth | JWT / session-based auth |
+| Migrations | SQL migrations |
+| Dev environment | Docker Compose |
+
+## Architecture
+
+```text
+React SPA
+   │  HTTPS / JSON
+   ▼
+Go API  ──►  PostgreSQL
+   │            │
+   └── auth, RBAC, workspace scoping
