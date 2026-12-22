@@ -31,7 +31,7 @@ for durable, relational data.
 
 | Layer | Technology |
 | --- | --- |
-| Frontend | React + TypeScript |
+| Frontend | React + JavaScript |
 | Backend | Go (REST API) |
 | Database | PostgreSQL |
 | Auth | JWT / session-based auth |

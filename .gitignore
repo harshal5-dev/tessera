@@ -1,0 +1,37 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Go Service
+bin/
+tmp/
+/api
+/tessera
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Frontend (React / Vite)
+node_modules/
+web/dist/
+.vite/
+*.log
+
+# Local Reference Docs
+docs/*-reference.md
