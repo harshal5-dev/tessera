@@ -7,10 +7,10 @@
 | **Project** | Tessera (Multi-Tenant Workspace, Project & Task Management Platform) |
 | **Version** | `1.0` — Foundation Release |
 | **Status** | Draft / Approved for V1 Implementation |
-| **Primary Stack** | React + JavaScript · Go (REST API) · PostgreSQL 16+ · Redis 7 (AOF) · Docker Compose |
+| **Primary Stack** | React + JavaScript · Go (REST API) · PostgreSQL 19+ · Redis 8 (AOF) · Docker Compose |
 | **Multi-Tenancy Model** | Shared schema + denormalized `workspace_id` + Composite FKs + PostgreSQL Row-Level Security (RLS) |
 | **Auth Model** | Cookie-only Dual `HttpOnly` Cookies: 15m `EdDSA` (`Ed25519`) Access JWT + 14d Redis-backed rotated Refresh Token + Double-Submit CSRF |
-| **Last Updated** | 2026-12-25 |
+| **Last Updated** | 2026-12-27 |
 
 ---
 
@@ -43,7 +43,7 @@
 
 | Domain | V1 Capabilities |
 | --- | --- |
-| **Authentication** | Email/password registration and login (Argon2id), cookie-only dual `HttpOnly` cookies (15-minute `EdDSA` / `Ed25519` JWT `access_token` + 14-day path-scoped rotated `refresh_token` stored in Redis 7 with AOF persistence, automatic TTL expiry, bounded replay state with a short retry-grace window, and token-family replay detection), Redis-backed API rate limiting, layered CSRF protection (`SameSite=Lax` + `Origin` check + Double-Submit `X-CSRF-Token`), single-device logout and logout-all. Schema stays OAuth-ready (`users.password_hash` nullable). |
+| **Authentication** | Email/password registration and login (Argon2id), cookie-only dual `HttpOnly` cookies (15-minute `EdDSA` / `Ed25519` JWT `access_token` + 14-day path-scoped rotated `refresh_token` stored in Redis 8 with AOF persistence, automatic TTL expiry, bounded replay state with a short retry-grace window, and token-family replay detection), Redis-backed API rate limiting, layered CSRF protection (`SameSite=Lax` + `Origin` check + Double-Submit `X-CSRF-Token`), single-device logout and logout-all. Schema stays OAuth-ready (`users.password_hash` nullable). |
 | **Workspaces** | Users can create and belong to multiple isolated workspaces. Each workspace has an immutable UUID and a unique URL slug (`/:workspaceSlug`). |
 | **Token-Based Invitations** | Owners and Admins invite users by email with a pre-assigned role (`admin`, `member`, or `guest`), 7-day expiring SHA-256-hashed invite tokens, revocation, re-invite, and atomic acceptance. |
 | **RBAC & Project Visibility** | Four workspace roles (`owner`, `admin`, `member`, `guest`) combined with project-level visibility (`workspace` vs `private`) and `project_members` to scope guests and private projects. |
@@ -194,7 +194,7 @@ GRANT EXECUTE ON FUNCTION lookup_invite_by_token_hash(text) TO tessera_app;
 ```
 
 - It can return **at most one row** and requires knowledge of the exact SHA-256 hash of a 256-bit random token.
-- `SET search_path = public, pg_temp` prevents search-path hijacking attacks. Ensure `PUBLIC` has no `CREATE` privilege on `public` (PostgreSQL 15+ default) so unqualified objects cannot be shadowed.
+- `SET search_path = public, pg_temp` prevents search-path hijacking attacks. Ensure `PUBLIC` has no `CREATE` privilege on `public` (PostgreSQL 19 default; true since PostgreSQL 15) so unqualified objects cannot be shadowed.
 - The function returns the full invite email for server-side validation only; the public `GET /invites/{token}` response masks it (e.g., `a***@example.com`) and never exposes raw tokens or workspace-scoped member data.
 - Once Go validates the email match, expiry, revocation, and accepted state, acceptance executes inside a standard `WithTenantTx(ctx, invite.WorkspaceID, user.ID)` transaction that locks the invite row (`SELECT ... FOR UPDATE`) and conditionally updates `accepted_at` before inserting `workspace_members`, preventing concurrent double-accept races.
 - Login uses the same pattern via a minimal `SECURITY DEFINER` helper `auth_lookup_user_by_email(p_email text)` (owned by the `BYPASSRLS` definer role, `EXECUTE` granted only to `tessera_app`) returning only the fields required for credential verification; this keeps `users` self-scoped under RLS.
@@ -226,7 +226,7 @@ Tessera V1 uses **cookie-only authentication** with asymmetric **`EdDSA` (`Ed255
 | Cookie | Format & Attributes | Lifetime | Purpose & Security Rationale |
 | --- | --- | --- | --- |
 | **`access_token`** | `EdDSA` (`Ed25519`) signed JWT carrying **identity claims only** (`sub`, `iss`, `iat`, `exp`, `jti`). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age=900`. | `15 minutes` | Invisible to JS (XSS-resistant), short blast radius if intercepted, compact for every `/api/v1` request. |
-| **`refresh_token`** | 256-bit CSPRNG opaque string (base64url). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=1209600`. Only `SHA-256(token)` is persisted in Redis 7 (AOF-enabled, automatic 14d TTL). | `14 days` (sliding rotation) | Path-scoped strictly to auth endpoints (including `/api/v1/auth/password`, so the current session family can be identified and preserved while revoking other sessions). Server-side Redis storage enables sub-millisecond rotation, immediate revocation, auto-expiry, and replay detection. |
+| **`refresh_token`** | 256-bit CSPRNG opaque string (base64url). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=1209600`. Only `SHA-256(token)` is persisted in Redis 8 (AOF-enabled, automatic 14d TTL). | `14 days` (sliding rotation) | Path-scoped strictly to auth endpoints (including `/api/v1/auth/password`, so the current session family can be identified and preserved while revoking other sessions). Server-side Redis storage enables sub-millisecond rotation, immediate revocation, auto-expiry, and replay detection. |
 | **`csrf_token`** | 256-bit CSPRNG opaque string (base64url). `Secure; SameSite=Lax; Path=/; Max-Age=1209600` (readable by JS). | `14 days` (rotated with session) | Stateless Double-Submit CSRF defense. SPA reads this cookie and echoes it in the `X-CSRF-Token` header on mutating requests. |
 
 The `access_token` cookie uses `Path=/api/v1` and the `refresh_token` uses `Path=/api/v1/auth`, so refresh credentials are only sent to auth endpoints; `csrf_token` uses `Path=/`. Password changes live at `/api/v1/auth/password` specifically so the refresh cookie accompanies the request and identifies the current family to preserve while revoking other sessions.
@@ -236,9 +236,9 @@ The `access_token` cookie uses `Path=/api/v1` and the `refresh_token` uses `Path
 >
 > **Access-token revocation boundary:** Logout, logout-all, and password change revoke refresh-token families immediately, preventing renewal. Because access JWTs are stateless and short-lived, an already-issued access token can remain accepted until its 15-minute expiry unless a per-request session check is added; this is an accepted V1 trade-off and all cookie clearing/rotation behavior must reflect it.
 
-### 4.3 Redis 7 Session Store, Silent Refresh Rotation & Replay Detection
+### 4.3 Redis 8 Session Store, Silent Refresh Rotation & Replay Detection
 
-Refresh-token sessions are stored in **Redis 7** with **AOF persistence enabled** (`appendonly yes`, `appendfsync everysec`) so active sessions survive container restarts while native Redis TTLs (`EX 1209600`, 14 days) eliminate expired-row cleanup jobs. Replay state is deliberately bounded so Redis memory stays constant per active family instead of growing with every rotation:
+Refresh-token sessions are stored in **Redis 8** with **AOF persistence enabled** (`appendonly yes`, `appendfsync everysec`) so active sessions survive container restarts while native Redis TTLs (`EX 1209600`, 14 days) eliminate expired-row cleanup jobs. Replay state is deliberately bounded so Redis memory stays constant per active family instead of growing with every rotation:
 
 | Redis Key | Value & Type | TTL | Purpose |
 | --- | --- | --- | --- |
@@ -267,7 +267,7 @@ sequenceDiagram
     participant SPA as React SPA (Browser Cookies)
     participant API as Go Auth / API Server
     participant PG as PostgreSQL (users)
-    participant Redis as Redis 7 (AOF Sessions)
+    participant Redis as Redis 8 (AOF Sessions)
 
     SPA->>API: POST /api/v1/auth/login (email, password)
     API->>PG: Fetch user & verify Argon2id hash
@@ -513,7 +513,7 @@ erDiagram
     }
 ```
 
-### 6.2 Key PostgreSQL 16+ Declarative Schema Specification
+### 6.2 Key PostgreSQL 19+ Declarative Schema Specification
 
 > The DDL excerpts below specify structural constraints, composite tenant foreign keys, partial indexes, and RLS policies. Actual SQL migration files will be created during implementation.
 
@@ -630,7 +630,7 @@ CREATE TABLE tasks (
     CONSTRAINT idx_tasks_project_num UNIQUE (project_id, number),
     FOREIGN KEY (project_id, workspace_id)
         REFERENCES projects(id, workspace_id) ON DELETE CASCADE,
-    -- PostgreSQL 15+ column-targeted SET NULL keeps workspace_id intact on member removal
+    -- PostgreSQL 19 column-targeted SET NULL (feature since PostgreSQL 15) keeps workspace_id intact on member removal
     FOREIGN KEY (workspace_id, assignee_id)
         REFERENCES workspace_members(workspace_id, user_id)
         ON DELETE SET NULL (assignee_id)
@@ -670,7 +670,7 @@ CREATE TABLE activity_logs (
 
 #### Why Composite Tenant Foreign Keys Matter
 
-Every child table stores `workspace_id` directly for join-free O(1) RLS predicates **and** enforces composite foreign keys such as `(project_id, workspace_id) -> projects(id, workspace_id)`. This makes it **mathematically impossible** to create a task in Workspace A referencing a project or assignee in Workspace B — even if RLS were disabled during a maintenance script. Using PostgreSQL 15+ column-targeted `ON DELETE SET NULL (assignee_id)` ensures removing a member from a workspace automatically unassigns their tasks without ever attempting to null out `workspace_id`. The same column-targeted action on `activity_logs.project_id`/`task_id` preserves append-only audit rows when projects or tasks are deleted.
+Every child table stores `workspace_id` directly for join-free O(1) RLS predicates **and** enforces composite foreign keys such as `(project_id, workspace_id) -> projects(id, workspace_id)`. This makes it **mathematically impossible** to create a task in Workspace A referencing a project or assignee in Workspace B — even if RLS were disabled during a maintenance script. Using PostgreSQL 19 column-targeted `ON DELETE SET NULL (assignee_id)` (a feature available since PostgreSQL 15) ensures removing a member from a workspace automatically unassigns their tasks without ever attempting to null out `workspace_id`. The same column-targeted action on `activity_logs.project_id`/`task_id` preserves append-only audit rows when projects or tasks are deleted.
 
 > **UUID note:** `gen_random_uuid()` produces UUIDv4; the UUIDv7-looking values in §8 are illustrative only. If time-ordered UUIDv7 is preferred for index locality, generate it in Go and insert it explicitly (the `uuid` columns accept any valid UUID).
 
@@ -1067,7 +1067,7 @@ tessera/
 │   ├── server/                # Router setup, HTTP timeouts, health probes
 │   ├── middleware/            # Recoverer, RequestID, Logger, CORS, RateLimit, CSRF, Auth, RBAC
 │   ├── db/                    # pgxpool init, WithTenantTx / WithUserTx helpers
-│   ├── redis/                 # Redis 7 client, atomic Lua session rotation & rate limiter
+│   ├── redis/                 # Redis 8 client, atomic Lua session rotation & rate limiter
 │   ├── auth/                  # Argon2id, Ed25519 JWT, cookie & CSRF helpers, refresh rotation, password change
 │   ├── user/                  # Profile management
 │   ├── workspace/             # Workspaces, members, last-owner guard, invites
@@ -1088,8 +1088,8 @@ tessera/
 
 | Service | Image / Runtime | Purpose |
 | --- | --- | --- |
-| `postgres` | `postgres:16-alpine` | Primary DB initialized with `tessera_migrator` (`BYPASSRLS`, migration-only) and `tessera_app` (`NOBYPASSRLS`, runtime-only) roles; named volume `pgdata:/var/lib/postgresql/data` |
-| `redis` | `redis:7-alpine` | Refresh token sessions & rate limiting (AOF enabled: `--appendonly yes --appendfsync everysec`); named volume `redisdata:/data` so sessions survive container recreation |
+| `postgres` | `postgres:19-alpine` | Primary DB initialized with `tessera_migrator` (`BYPASSRLS`, migration-only) and `tessera_app` (`NOBYPASSRLS`, runtime-only) roles; named volume `pgdata:/var/lib/postgresql/data` |
+| `redis` | `redis:8-alpine` | Refresh token sessions & rate limiting (AOF enabled: `--appendonly yes --appendfsync everysec`); named volume `redisdata:/data` so sessions survive container recreation |
 | `mailpit` | `axllent/mailpit` | Captures outbound invite emails locally with a web inbox UI |
 | `migrate` | Go migration command | One-shot service connecting as `tessera_migrator` to apply versioned up/down SQL migrations; exits 0 before `api` starts |
 | `api` | Go API server | Connects strictly as `tessera_app` (`NOBYPASSRLS`); `depends_on: migrate: condition: service_completed_successfully` |
@@ -1111,8 +1111,8 @@ tessera/
 ### 10.4 Testing Strategy
 
 1. **Unit Tests**: Pure domain logic — RBAC permission matrix table tests, fractional indexing midpoint/rebalance edge cases, slug/project-key validators, JWT & Argon2id helpers, invite token/email matching, refresh grace/replay state transitions.
-2. **Database, Redis & RLS Integration Tests (`testcontainers-go` + PostgreSQL 16 + Redis 7)**:
-   - Spins up real PostgreSQL 16 and Redis 7 containers, applies all migrations as `tessera_migrator`, and connects to Postgres as the `tessera_app` (`NOBYPASSRLS`) role.
+2. **Database, Redis & RLS Integration Tests (`testcontainers-go` + PostgreSQL 19 + Redis 8)**:
+   - Spins up real PostgreSQL 19 and Redis 8 containers, applies all migrations as `tessera_migrator`, and connects to Postgres as the `tessera_app` (`NOBYPASSRLS`) role.
    - **Dedicated Tenant-Isolation Test Suite**: Seeds Workspaces A and B, scopes `WithTenantTx` to Workspace A, and executes raw SQL queries that **intentionally omit** `WHERE workspace_id = ...` (`SELECT * FROM tasks`, `UPDATE tasks SET title = 'pwned'`, `DELETE FROM projects`, `DELETE FROM activity_logs`). Asserts PostgreSQL RLS returns zero rows from Workspace B, blocks cross-tenant `INSERT`s via `WITH CHECK`, and denies `activity_logs` mutation/deletion at the privilege/RLS layer while preserving audit rows after task/project deletion.
    - **Global-table & helper tests**: verifies `users`/`workspaces` self/membership-scoped RLS, that cross-user profile reads only expose safe fields via `workspace_member_profiles` for shared workspaces (never `email`/`password_hash`), that `lookup_invite_by_token_hash` and `auth_lookup_user_by_email` work under `FORCE RLS` via the `BYPASSRLS` definer owner, and that concurrent invite acceptance is single-winner.
    - Verifies composite FK enforcement, last-owner concurrent race protection, atomic `task_seq` under parallel goroutines, Redis Lua refresh-token grace/lost-response recovery and replay family revocation, `user_families` TTL sliding, and Redis rate-limit enforcement/fail-closed behavior.
@@ -1137,7 +1137,7 @@ tessera/
 ### ADR-003: Cookie-Only Dual `HttpOnly` Cookies with `EdDSA` (`Ed25519`) Access JWT & Layered CSRF
 
 - **Context**: Pure stateless JWTs cannot revoke permissions promptly; storing tokens in `localStorage` exposes them to XSS; symmetric `HS256` requires sharing a single secret when splitting into microservices later.
-- **Decision**: Use cookie-only authentication with a 15-minute identity-only `EdDSA` (`Ed25519`) JWT in an `HttpOnly` `access_token` cookie (with `kid` header for rotation), a 14-day path-scoped rotated `refresh_token` `HttpOnly` cookie backed by Redis 7 (AOF) with bounded replay state, grace-window retry recovery, and family-based replay detection, and layered CSRF defense (`SameSite=Lax` + `Origin`/JSON media-type validation + stateless Double-Submit `X-CSRF-Token`). Password changes live under `/api/v1/auth` so the refresh cookie identifies the current family; resolve `workspace_members` live per request.
+- **Decision**: Use cookie-only authentication with a 15-minute identity-only `EdDSA` (`Ed25519`) JWT in an `HttpOnly` `access_token` cookie (with `kid` header for rotation), a 14-day path-scoped rotated `refresh_token` `HttpOnly` cookie backed by Redis 8 (AOF) with bounded replay state, grace-window retry recovery, and family-based replay detection, and layered CSRF defense (`SameSite=Lax` + `Origin`/JSON media-type validation + stateless Double-Submit `X-CSRF-Token`). Password changes live under `/api/v1/auth` so the refresh cookie identifies the current family; resolve `workspace_members` live per request.
 - **Consequences**: Full XSS isolation for both tokens, compact `~250–300B` cookies, seamless public-key / JWKS verification for future microservices, and immediate RBAC revocation. Trade-off: requires explicit CSRF middleware, one indexed DB lookup per workspace-scoped request, single-flight + cross-tab refresh coordination in the SPA, and logout/password-change stop renewal immediately while existing 15-minute access JWTs expire naturally.
 
 ### ADR-004: Lexicographical Fractional Indexing for Kanban Ordering
@@ -1146,10 +1146,10 @@ tessera/
 - **Decision**: Use `position TEXT COLLATE "C"` base-62 fractional indexing computed server-side from neighbor task IDs, with a length threshold rebalance (`> 32` chars).
 - **Consequences**: `O(1)` single-row writes for almost all drags and deterministic column ordering. Trade-off: slightly more complex midpoint helper and occasional single-column rebalance.
 
-### ADR-005: Redis 7 (AOF) for Refresh Token Sessions & Distributed Rate Limiting
+### ADR-005: Redis 8 (AOF) for Refresh Token Sessions & Distributed Rate Limiting
 
 - **Context**: Refresh tokens expire automatically after 14 days and require atomic rotation + replay detection; API rate limiting should persist across restarts and scale cleanly across multiple Go API replicas in future deployments.
-- **Decision**: Store refresh-token families (`rt:<hash>`, `rt_family:<family_id>`, `user_families:<user_id>`) with at most the active token plus one bounded previous rotated token per family, and rate-limit buckets in Redis 7 with AOF persistence (`appendonly yes`, `appendfsync everysec`), using atomic Lua scripts for rotation/revocation/grace recovery and throttling.
+- **Decision**: Store refresh-token families (`rt:<hash>`, `rt_family:<family_id>`, `user_families:<user_id>`) with at most the active token plus one bounded previous rotated token per family, and rate-limit buckets in Redis 8 with AOF persistence (`appendonly yes`, `appendfsync everysec`), using atomic Lua scripts for rotation/revocation/grace recovery and throttling.
 - **Consequences**: Zero expired-row cleanup jobs in PostgreSQL, bounded Redis memory, sub-millisecond session operations, restart durability via AOF (up to ~1s `everysec` loss on hard crash), and horizontally scalable rate limiting ready for V2/V3 (Pub/Sub, RBAC caching). Trade-off: adds one extra stateful container to deploy, requires explicit fail-closed Redis failure handling on session/rate-limited endpoints, and needs grace-window tuning for lost refresh responses/multi-tab races.
 
 ---
