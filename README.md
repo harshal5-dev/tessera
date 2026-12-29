@@ -27,23 +27,28 @@ for durable, relational data.
   bots, and integrations tomorrow.
 - **Fast, focused UI** — built for daily use, not configuration.
 
-## Stack
+## V1 stack
 
 | Layer | Technology |
 | --- | --- |
 | Frontend | React + JavaScript |
 | Backend | Go (REST API) |
-| Database | PostgreSQL |
-| Auth | JWT / session-based auth |
-| Migrations | SQL migrations |
-| Dev environment | Docker Compose |
+| Database | PostgreSQL 19 with row-level security |
+| Auth | Short-lived access JWT and rotating refresh cookie |
+| Sessions and rate limits | Redis 8 with AOF persistence |
+| Migrations | Versioned SQL under a separate database role |
+| Dev environment | Docker Compose and Mailpit |
 
-## Architecture
+## Planned architecture
 
 ```text
-React SPA
-   │  HTTPS / JSON
-   ▼
-Go API  ──►  PostgreSQL
-   │            │
-   └── auth, RBAC, workspace scoping
+React SPA ── HTTPS / JSON ──► Go API
+                               ├── PostgreSQL 19   workspaces, tasks and activity
+                               ├── Redis 8         sessions and rate limits
+                               └── SMTP / Mailpit  invitations after commit
+```
+
+The [V1 system design](docs/system-design-v1.md) describes the target
+architecture and API contracts. The implementation is in progress. Go runs
+on the host during the first database lesson, then joins the Compose stack
+as the remaining services are added.

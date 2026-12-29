@@ -6,11 +6,11 @@
 | --- | --- |
 | **Project** | Tessera (Multi-Tenant Workspace, Project & Task Management Platform) |
 | **Version** | `1.0` — Foundation Release |
-| **Status** | Draft / Approved for V1 Implementation |
-| **Primary Stack** | React + JavaScript · Go (REST API) · PostgreSQL 19+ · Redis 8 (AOF) · Docker Compose |
+| **Status** | V1 implementation plan · revised after design review |
+| **Primary Stack** | React + JavaScript · Go (REST API) · PostgreSQL 19 · Redis 8 (AOF) · Docker Compose |
 | **Multi-Tenancy Model** | Shared schema + denormalized `workspace_id` + Composite FKs + PostgreSQL Row-Level Security (RLS) |
 | **Auth Model** | Cookie-only Dual `HttpOnly` Cookies: 15m `EdDSA` (`Ed25519`) Access JWT + 14d Redis-backed rotated Refresh Token + Double-Submit CSRF |
-| **Last Updated** | 2026-12-27 |
+| **Last Updated** | 2026-12-29 |
 
 ---
 
@@ -32,6 +32,17 @@
 
 ## 1. Goals, V1 Scope
 
+**How to use this document.** This is the intended V1 contract. The repository builds it incrementally. Keep one Go deployment, one PostgreSQL database and Redis for the specified session and rate-limit operations. Leave service extraction, real-time push and attachments for later.
+
+| Milestone | Decision to implement | Evidence before moving on |
+| --- | --- | --- |
+| Lessons 03 to 06 | Bounded HTTP lifecycle, PostgreSQL 19, migrations, scoped transactions | A pooled connection can serve two workspaces sequentially with the correct data each time. |
+| Lessons 07 to 10 | Identity, sessions, browser contract and Redis | Parallel requests share one renewal. An unavailable dependency is distinguishable from a signed-out user. |
+| Lessons 11 to 16 | Membership, invites, projects, board, comments and activity | A cold link resolves to the right project. Concurrent edits have a defined outcome. |
+| Lessons 17 to 20 | React integration, verification and deployment | One browser journey covers an invitation, a move, a reload and a workspace switch. |
+
+**V1 boundary.** The API catalog has 47 business operations under `/api/v1` and two root-level operational probes. The React client consumes these contracts. Do not create a second API surface for the board.
+
 ### 1.1 Engineering Goals
 
 - **Zero Cross-Tenant Leakage**: A bug in an application handler or a missing `WHERE workspace_id = $1` clause must not expose or mutate another tenant's rows.
@@ -48,7 +59,7 @@
 | **Token-Based Invitations** | Owners and Admins invite users by email with a pre-assigned role (`admin`, `member`, or `guest`), 7-day expiring SHA-256-hashed invite tokens, revocation, re-invite, and atomic acceptance. |
 | **RBAC & Project Visibility** | Four workspace roles (`owner`, `admin`, `member`, `guest`) combined with project-level visibility (`workspace` vs `private`) and `project_members` to scope guests and private projects. |
 | **Projects** | Workspace-scoped projects with immutable uppercase key prefix (e.g., `ENG`, `DESIGN`), atomic per-project sequence counter (`task_seq`) generating keys like `ENG-42`, status lifecycle (`active`, `paused`, `completed`, `archived`), and optional project lead. |
-| **Tasks & Kanban Ordering** | Fixed V1 workflow statuses (`backlog`, `todo`, `in_progress`, `in_review`, `done`, `canceled`), priorities (`none`, `low`, `medium`, `high`, `urgent`), assignee, reporter, due date, Markdown description, soft archive, and O(1) drag-and-drop ordering via lexicographical fractional indexing (`position`). |
+| **Tasks & Kanban Ordering** | Fixed V1 workflow statuses (`backlog`, `todo`, `in_progress`, `in_review`, `done`, `canceled`), priorities (`none`, `low`, `medium`, `high`, `urgent`), assignee, reporter, due date, Markdown description, soft archive, and usually single-row moves via lexicographical fractional indexing (`position`). |
 | **Task Comments** | Markdown comments on tasks, author editing, soft delete (`deleted_at`), and admin/owner moderation. |
 | **Audit & Activity Log** | Append-only `activity_logs` recording workspace governance events (`invite.created`, `invite.revoked`, `member.joined`, `member.role_changed`, `project.created`) and task lifecycle changes (`task.status_changed`, `task.assignee_changed`, `task.commented`, `comment.deleted`) with structured `JSONB` metadata. Runtime role has no `UPDATE`/`DELETE` privilege on this table; task/project deletions preserve audit rows via `ON DELETE SET NULL`. |
 
@@ -57,6 +68,8 @@
 ## 2. High-Level System Architecture
 
 ![Tessera High-Level System Architecture](assets/architecture.excalidraw.svg)
+
+The diagram follows the main request to PostgreSQL. The Go API also calls Redis 8 for session state and rate limits. Mailpit receives local invitation emails only after a successful commit.
 
 ### 2.1 Why a Go Modular Monolith for V1?
 
@@ -71,6 +84,8 @@
 
 Every incoming request flows through an ordered, deterministic middleware chain:
 
+Route `GET /healthz` and `GET /readyz` outside the authenticated and Redis-limited API group. Keep request IDs, recovery and logging on both. A liveness request must be able to complete during a dependency outage.
+
 1. **Recoverer**: Catches unexpected panics, logs stack trace with `request_id`, and returns a safe `500` JSON envelope without leaking internals.
 2. **RequestID**: Accepts valid inbound `X-Request-Id` or generates a UUIDv4/ULID; propagates via `context.Context` and response header.
 3. **StructuredLogger**: Emits one structured JSON access log (`log/slog`) on completion with `method`, `route` (matched route template), `status`, `duration_ms`, `request_id`, `user_id`, and `workspace_id` (identity values are read from request-scoped state populated by the inner auth/RBAC middleware). Raw paths are logged only when safe; token-bearing routes (`/invites/:token`, `/invites/:token/accept`) log the redacted route template only. Access logs are written after the inner middleware chain returns so auth-derived IDs are available.
@@ -79,7 +94,7 @@ Every incoming request flows through an ordered, deterministic middleware chain:
 6. **CSRFGuard**: On mutating methods (`POST`, `PUT`, `PATCH`, `DELETE`), verifies `Origin` matches the configured frontend allowlist, and when a request body is present enforces a JSON media type (`application/json` or `application/*+json`, parsed with `mime.ParseMediaType` to allow `; charset=utf-8`). Bodyless mutations remain protected by `Origin` + CSRF-token checks. On authenticated routes plus `/api/v1/auth/refresh`, `/api/v1/auth/logout`, and `/api/v1/auth/password`, also verifies `Cookie[csrf_token]` equals `Header[X-CSRF-Token]` using `crypto/subtle.ConstantTimeCompare`.
 7. **JWTAuthenticator** *(protected routes)*: Cookie-only — reads `access_token` from the `HttpOnly` cookie, strictly pins valid algorithm to `EdDSA` (`Ed25519`), verifies the signature using the `Ed25519` public key selected by `kid`, checks `iss` and `exp`, and extracts `user_id` into request context.
 8. **User RateLimiter** *(authenticated routes)*: Redis-backed atomic Lua limiter keyed by authenticated `user_id` (`rl:user:<user_id>`, generous sustained bucket for general `/api/v1/*`). Runs after JWT verification so the key is trustworthy; public/auth routes remain covered by the IP limiter in step 5. Redis unavailability fails closed with `503` for rate-limited API traffic.
-9. **WorkspaceContext & RBACGuard** *(workspace-scoped routes)*: Parses `{workspaceId}` UUID from the path, queries `workspace_members` in PostgreSQL to confirm active membership and resolve the live `role`, rejects non-members with `404` (anti-enumeration), and attaches `TenantScope{WorkspaceID, UserID, Role}` to the request context.
+9. **WorkspaceContext & RBACGuard** *(workspace-scoped routes)*: Parse the workspace UUID and verified user ID. The service opens one scoped transaction, resolves membership and authorizes the action before loading domain data. Return `404` for non-members. Pass the transaction and live role to the repository, with no second connection or separate preflight authorization query. Workspace creation and invitation acceptance have distinct entry points below.
 
 ### 2.3 Internal Domain Modules
 
@@ -132,7 +147,7 @@ When using a shared connection pool (`pgxpool`), calling session-level `SET app.
 
 Tessera enforces strict **transaction-local scoping**:
 
-1. All workspace-scoped database operations **must** execute inside a repository helper: `WithTenantTx(ctx, workspaceID, userID, fn)`.
+1. For existing members, run workspace-scoped work in `WithTenantTx(ctx, workspaceID, userID, fn)`. The service owns the transaction. Repository methods receive the transaction explicitly. Defer rollback immediately after beginning the transaction and return any commit error.
 2. Immediately after `BEGIN`, the helper executes:
 
    ```sql
@@ -141,11 +156,12 @@ Tessera enforces strict **transaction-local scoping**:
      set_config('app.current_user_id',    $2, true);
    ```
 
-3. The third argument (`is_local => true`, equivalent to `SET LOCAL`) binds both settings exclusively to the active transaction. PostgreSQL automatically clears them on `COMMIT` or `ROLLBACK` before the connection returns to `pgxpool`.
+3. The third argument (`is_local => true`, equivalent to `SET LOCAL`) binds both settings exclusively to the active transaction. Commit or rollback restores the previous settings. Never set a session-wide tenant default.
+4. Inside the same transaction, read the caller’s membership, then check visibility and action permissions. For a write, coordinate membership changes with the lock order in the RBAC section. Write the domain change and its activity row together. Commit before responding or sending email.
 
-For user-only authenticated operations that span workspaces (such as listing the user's own workspace switcher), `WithUserTx(ctx, userID, fn)` sets `app.current_user_id` and explicitly sets `app.current_workspace_id` to `''` (empty string). Policies parse the setting with `(SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)` — so an unset context evaluates safely to `NULL` and **fails closed** (returns zero rows rather than raising a cast error or leaking rows), while the scalar `(SELECT ...)` wrapper triggers a PostgreSQL `InitPlan` that evaluates the tenant UUID **once per query** instead of per row.
+For user-only authenticated operations that span workspaces (such as listing the user's own workspace switcher), `WithUserTx(ctx, userID, fn)` sets `app.current_user_id` and explicitly sets `app.current_workspace_id` to `''` (empty string). Policies parse the setting with `(SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)` — so an unset context evaluates safely to `NULL` and **fails closed** (returns zero rows rather than raising a cast error or leaking rows), and the scalar subquery gives the planner an opportunity to evaluate a stable input once.
 
-**Bootstrap flows:** creating a new workspace generates the workspace UUID before the transaction, enters `WithTenantTx(ctx, newWorkspaceID, userID)`, inserts the `workspaces` row with that explicit UUID (no `RETURNING` read is needed before the owner membership exists), and inserts the caller's `workspace_members` owner row (policy checks `workspace_id = app.current_workspace_id`). The workspace INSERT policy checks `created_by = app.current_user_id`. Registration similarly generates the new user UUID and uses `WithUserTx(ctx, newUserID)` so the self-scoped `users` INSERT policy passes; login uses the narrow `auth_lookup_user_by_email` definer helper. This keeps every write compliant with RLS without adding bypass paths for the runtime role.
+**Bootstrap flows:** creating a new workspace generates the workspace UUID before the transaction, uses a dedicated creation transaction with the same two local settings, inserts the `workspaces` row with that explicit UUID (no `RETURNING` read is needed before the owner membership exists), and inserts the caller's `workspace_members` owner row (policy checks `workspace_id = app.current_workspace_id`). The workspace INSERT policy checks `created_by = app.current_user_id`. Registration similarly generates the new user UUID and uses `WithUserTx(ctx, newUserID)` so the self-scoped `users` INSERT policy passes; login uses the narrow `auth_lookup_user_by_email` definer helper. This keeps every write compliant with RLS without adding bypass paths for the runtime role.
 
 ### 3.4 Table RLS Classification & Edge Cases
 
@@ -153,7 +169,7 @@ For user-only authenticated operations that span workspaces (such as listing the
 | --- | --- | --- |
 | **Identity / Workspace Metadata (RLS Enabled)** | `users`, `workspaces` | `users`: runtime may `SELECT`/`INSERT`/`UPDATE`/`DELETE` only rows with `id = app.current_user_id` (registration pre-generates the user UUID and enters `WithUserTx`); login uses the narrow `SECURITY DEFINER` helper `auth_lookup_user_by_email(lower_email)` returning auth fields only. Cross-user display fields (`id`, `full_name`, `avatar_url`) needed for member directories, assignees/reporters, comment authors, and activity actors come from a narrow read-only `SECURITY DEFINER` view/function (`workspace_member_profiles`) that checks shared workspace membership using `app.current_user_id` and never exposes `email` or `password_hash`; guest “own project peers” filtering remains app-layer. `workspaces`: `SELECT` requires membership via `EXISTS` over `workspace_members` for `app.current_user_id`; `INSERT` requires `created_by = app.current_user_id`; `UPDATE` requires owner/admin membership; `DELETE` requires owner membership. Workspace slug resolution therefore cannot expose non-member workspace metadata even if an application query forgets the membership join. |
 | **Dual-Access Membership** | `workspace_members` | `SELECT`: allowed if `workspace_id = (SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid) OR user_id = (SELECT NULLIF(current_setting('app.current_user_id', true), '')::uuid)` so users can list their own memberships for the workspace switcher without reading other members of unselected workspaces. `INSERT`/`UPDATE`/`DELETE`: strictly require `workspace_id = (SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)`. Guest member-directory filtering (“own project peers”) remains application-layer because RLS is tenant/identity scoping, not role scoping. |
-| **Strict Tenant-Scoped** | `workspace_invites`, `projects`, `project_members`, `tasks`, `task_comments` | Both `USING` (reads/updates/deletes) and `WITH CHECK` (inserts/updates) require `workspace_id = (SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)` (`InitPlan` once-per-query evaluation). |
+| **Strict Tenant-Scoped** | `workspace_invites`, `projects`, `project_members`, `tasks`, `task_comments` | Both `USING` (reads/updates/deletes) and `WITH CHECK` (inserts/updates) require `workspace_id = (SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)` (verify the plan with representative data). |
 | **Append-Only Tenant Audit** | `activity_logs` | Strict tenant `SELECT` and `INSERT` policies only; no `UPDATE`/`DELETE` policies and no `UPDATE`/`DELETE` table privileges for `tessera_app`. Task/project deletions use column-targeted `ON DELETE SET NULL` so audit rows survive; only tenant/workspace deletion cascades audit removal. |
 
 #### Solving the Invite Token Lookup Edge Case
@@ -178,13 +194,13 @@ RETURNS TABLE (
 LANGUAGE sql
 SECURITY DEFINER
 STABLE
-SET search_path = public, pg_temp
+SET search_path = pg_catalog, pg_temp
 AS $$
   SELECT
     i.id, i.workspace_id, w.name, w.slug,
     i.email, i.role, i.expires_at, i.accepted_at, i.revoked_at
-  FROM workspace_invites i
-  JOIN workspaces w ON w.id = i.workspace_id
+  FROM public.workspace_invites i
+  JOIN public.workspaces w ON w.id = i.workspace_id
   WHERE i.token_hash = p_token_hash
   LIMIT 1;
 $$;
@@ -194,9 +210,9 @@ GRANT EXECUTE ON FUNCTION lookup_invite_by_token_hash(text) TO tessera_app;
 ```
 
 - It can return **at most one row** and requires knowledge of the exact SHA-256 hash of a 256-bit random token.
-- `SET search_path = public, pg_temp` prevents search-path hijacking attacks. Ensure `PUBLIC` has no `CREATE` privilege on `public` (PostgreSQL 19 default; true since PostgreSQL 15) so unqualified objects cannot be shadowed.
+- Set a trusted search path and qualify table names. Provision the schema so only trusted owners can create objects there. Create the function and restrict execution in a single migration transaction.
 - The function returns the full invite email for server-side validation only; the public `GET /invites/{token}` response masks it (e.g., `a***@example.com`) and never exposes raw tokens or workspace-scoped member data.
-- Once Go validates the email match, expiry, revocation, and accepted state, acceptance executes inside a standard `WithTenantTx(ctx, invite.WorkspaceID, user.ID)` transaction that locks the invite row (`SELECT ... FOR UPDATE`) and conditionally updates `accepted_at` before inserting `workspace_members`, preventing concurrent double-accept races.
+- Invitation acceptance uses a dedicated pre-membership transaction. Look up the hash, set both transaction-local IDs using the returned workspace and authenticated user, lock the invite, then recheck its hash, normalized email, expiry and state. Insert membership, mark the invitation accepted and append activity in one commit. Keep this path separate from ordinary member operations.
 - Login uses the same pattern via a minimal `SECURITY DEFINER` helper `auth_lookup_user_by_email(p_email text)` (owned by the `BYPASSRLS` definer role, `EXECUTE` granted only to `tessera_app`) returning only the fields required for credential verification; this keeps `users` self-scoped under RLS.
 
 ---
@@ -219,20 +235,20 @@ Password length is validated server-side: minimum `10` characters, maximum `128`
 
 Tessera V1 uses **cookie-only authentication** with asymmetric **`EdDSA` (`Ed25519`)** JWT signing (Go stdlib `crypto/ed25519`) and a `kid` header for zero-downtime key rotation:
 
-- **Microservice-Ready Key Separation**: Only the auth issuer holds the `Ed25519` private key. When Tessera later splits services, downstream microservices verify `access_token` cookies using only the public key (or a `/.well-known/jwks.json` endpoint) without ever sharing a signing secret.
+- **Microservice-Ready Key Separation**: Only the auth issuer holds the `Ed25519` private key. If Tessera later splits services, downstream microservices verify `access_token` cookies using only the public key (or a `/.well-known/jwks.json` endpoint) without ever sharing a signing secret.
 - **Compact Cookie Footprint**: `Ed25519` signatures are 64 bytes (`~250–300B` total JWT), keeping cookies small on every request — unlike bulky `RS256` tokens (`~550–650B`).
 - **Algorithm Pinning**: JWT verification explicitly restricts allowed algorithms to `EdDSA` to prevent algorithm-confusion attacks.
 
 | Cookie | Format & Attributes | Lifetime | Purpose & Security Rationale |
 | --- | --- | --- | --- |
 | **`access_token`** | `EdDSA` (`Ed25519`) signed JWT carrying **identity claims only** (`sub`, `iss`, `iat`, `exp`, `jti`). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1; Max-Age=900`. | `15 minutes` | Invisible to JS (XSS-resistant), short blast radius if intercepted, compact for every `/api/v1` request. |
-| **`refresh_token`** | 256-bit CSPRNG opaque string (base64url). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=1209600`. Only `SHA-256(token)` is persisted in Redis 8 (AOF-enabled, automatic 14d TTL). | `14 days` (sliding rotation) | Path-scoped strictly to auth endpoints (including `/api/v1/auth/password`, so the current session family can be identified and preserved while revoking other sessions). Server-side Redis storage enables sub-millisecond rotation, immediate revocation, auto-expiry, and replay detection. |
+| **`refresh_token`** | 256-bit CSPRNG opaque string (base64url). `HttpOnly; Secure; SameSite=Lax; Path=/api/v1/auth; Max-Age=1209600`. Redis 8 stores the token digest and family metadata (AOF-enabled, automatic 14d TTL). | `14 days` (sliding rotation) | Path-scoped strictly to auth endpoints (including `/api/v1/auth/password`, so the current session family can be identified and preserved while revoking other sessions). Server-side Redis storage enables atomic family rotation, refresh revocation, auto-expiry, and replay detection. |
 | **`csrf_token`** | 256-bit CSPRNG opaque string (base64url). `Secure; SameSite=Lax; Path=/; Max-Age=1209600` (readable by JS). | `14 days` (rotated with session) | Stateless Double-Submit CSRF defense. SPA reads this cookie and echoes it in the `X-CSRF-Token` header on mutating requests. |
 
 The `access_token` cookie uses `Path=/api/v1` and the `refresh_token` uses `Path=/api/v1/auth`, so refresh credentials are only sent to auth endpoints; `csrf_token` uses `Path=/`. Password changes live at `/api/v1/auth/password` specifically so the refresh cookie accompanies the request and identifies the current family to preserve while revoking other sessions.
 
 > **Why workspace roles are NOT embedded inside the JWT:**
-> Embedding memberships or roles in a 15-minute stateless JWT means a demoted admin or removed member keeps elevated privileges until the token expires. Keeping JWTs identity-only and resolving `workspace_members` per request costs one indexed primary-key lookup (`< 1 ms` in RAM) and guarantees **immediate revocation** of permissions.
+> Embedding memberships or roles in a 15-minute stateless JWT means a demoted admin or removed member keeps elevated privileges until the token expires. Keeping JWTs identity-only and resolving `workspace_members` per request costs one indexed primary-key lookup and applies committed permission changes on the next authorization check.
 >
 > **Access-token revocation boundary:** Logout, logout-all, and password change revoke refresh-token families immediately, preventing renewal. Because access JWTs are stateless and short-lived, an already-issued access token can remain accepted until its 15-minute expiry unless a per-request session check is added; this is an accepted V1 trade-off and all cookie clearing/rotation behavior must reflect it.
 
@@ -248,7 +264,7 @@ Refresh-token sessions are stored in **Redis 8** with **AOF persistence enabled*
 
 Two configurable windows govern rotation:
 
-- **`GRACE_WINDOW`** (e.g., `30–60s`): a just-rotated predecessor presented again immediately is treated as a benign retry/race/lost-response recovery — the Lua script issues a fresh successor token and advances the family head instead of revoking the family. The SPA additionally coordinates refresh across tabs (Web Locks / `BroadcastChannel`) to avoid unnecessary races.
+- **`GRACE_WINDOW`** (e.g., `30–60s`): a just-rotated predecessor presented again immediately is treated as a benign retry/race/lost-response recovery — the Lua script issues a fresh successor token and advances the family head instead of revoking the family. The SPA serializes renewals across tabs when Web Locks is available. A retry does not restart the original grace clock.
 - **`REPLAY_WINDOW`** (e.g., `24h`): once outside the grace window, a rotated predecessor presented again is treated as theft/replay and revokes the entire family.
 
 Every login starts a refresh token **family** identified by a unique `family_id`. Each call to `POST /api/v1/auth/refresh` runs an **atomic Redis Lua script**:
@@ -279,7 +295,7 @@ sequenceDiagram
 
     Note over SPA,API: 15 minutes pass — Access JWT cookie expires
     SPA->>API: GET /api/v1/workspaces/:id/tasks (expired or missing access_token cookie)
-    API-->>SPA: 401 Unauthorized (token_expired)
+    API-->>SPA: 401 Unauthorized (access_required)
 
     SPA->>API: POST /api/v1/auth/refresh (single-flight + cross-tab lock, Cookie: refresh_token=T1, csrf_token + X-CSRF-Token)
     API->>Redis: Atomic Lua: verify T1 active & family head, mark T1 rotated (bounded TTL), store T2, advance rt_family:F1, refresh user_families TTL
@@ -294,7 +310,7 @@ sequenceDiagram
     API-->>SPA: 401 Unauthorized + clear all auth cookies (forces re-login)
 ```
 
-> **Lost-response / multi-tab recovery:** If the refresh response is lost in transit or two tabs race with the same `T1`, the second request arriving within `GRACE_WINDOW` receives a fresh successor token rather than revoking the session family. Once outside the grace window, any reuse of a rotated token is treated as replay. The SPA re-reads the rotated `csrf_token` cookie before retrying queued mutations so retries carry the new header value.
+> **Lost-response / multi-tab recovery:** If the refresh response is lost in transit or two tabs race with the same `T1`, the second request arriving within `GRACE_WINDOW` receives a fresh successor token rather than revoking the session family. After grace, only the retained predecessor can identify its family. Older or expired records return 401 as specified above. The SPA re-reads the rotated `csrf_token` cookie before retrying queued mutations so retries carry the new header value.
 
 ### 4.4 XSS & CSRF Posture
 
@@ -302,7 +318,7 @@ sequenceDiagram
 - **CSRF Mitigation (Defense-in-Depth — 3 Layers)**:
   1. **Cookie Attributes**: All auth cookies enforce `SameSite=Lax` and `Secure` (blocking cross-site POST requests by default and restricting transmission to HTTPS). Only `csrf_token` omits `HttpOnly` so the SPA can echo it; it contains no authentication capability by itself.
   2. **Origin & Content-Type Enforcement**: All mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`) verify the `Origin` header matches the configured frontend allowlist (rejecting missing or `null` origins for cookie-authenticated mutations). When a request has a body, the server requires a JSON media type (`application/json` or `application/*+json`, allowing `; charset=utf-8`); bodyless mutations (e.g., `DELETE`, `/auth/refresh`, `/auth/logout`) remain protected by `Origin` + CSRF-token checks. This protects pre-session routes like `/auth/login` and `/auth/register` against cross-site HTML `<form>` submission.
-  3. **Stateless Double-Submit CSRF Token**: All authenticated mutations (plus `/api/v1/auth/refresh`, `/api/v1/auth/logout`, and `/api/v1/auth/password`) must echo the `csrf_token` cookie value in the `X-CSRF-Token` header; `CSRFGuard` compares both in constant time (`crypto/subtle.ConstantTimeCompare`). Because cross-origin sites cannot read cookies or attach custom headers under CORS, forged requests are rejected with `403 Forbidden`. The CSRF cookie rotates with refresh; the SPA re-reads it before sending queued retries.
+  3. **Stateless Double-Submit CSRF Token**: All authenticated mutations (plus `/api/v1/auth/refresh`, `/api/v1/auth/logout`, and `/api/v1/auth/password`) must echo the `csrf_token` cookie value in the `X-CSRF-Token` header; `CSRFGuard` compares both in constant time (`crypto/subtle.ConstantTimeCompare`). Return `403 Forbidden` if the required header or cookie is missing, empty or inconsistent. Keep the SPA and API on a single trusted origin for V1. The CSRF cookie rotates with refresh; the SPA re-reads it before sending queued retries.
 - **Cookie-Auth / API-First Boundary**: Cookie-only auth and `Origin` enforcement are designed for the first-party browser SPA. Future non-browser clients (mobile apps, CLIs, bots) will authenticate with explicit credentials/PATs rather than browser cookies, so `Origin` is not required for those non-cookie schemes. CORS never uses wildcard origins with credentials.
 - **Timing & Enumeration Defense**: Login runs a dummy Argon2id check when an email is not found or `password_hash` is `NULL` to equalize latency and returns a generic `invalid_credentials` error. Invite preview exposes only masked email hints; raw invite tokens are never logged.
 
@@ -327,8 +343,10 @@ Every project has a `visibility` setting:
 
 - The project creator is automatically inserted into `project_members` in the creation transaction, so a creator of a `private` project can immediately access it. If `lead_id` is omitted at creation, the creator is set as the initial lead; if a different lead is supplied, that user must satisfy the lead rules below and is added to `project_members`.
 - `lead_id` is optional and must reference a workspace member whose workspace role is `owner`, `admin`, or `member` (never `guest`) **and** who is present in `project_members`. Setting a lead adds them to `project_members` if absent; a guest can never be assigned as lead.
-- Removing a project member who is the current lead clears `lead_id` in the same transaction (and logs the change); a workspace-member removal already clears it through the column-targeted `ON DELETE SET NULL (lead_id)` foreign key.
+- Demoting a lead to guest or removing that lead from the project clears `lead_id` in the same transaction (and logs the change); a workspace-member removal already clears it through the column-targeted `ON DELETE SET NULL (lead_id)` foreign key.
 - Project visibility, guest scoping, and member-directory filtering are enforced in the Go service/RBAC layer (with integration tests); PostgreSQL RLS is the tenant/identity isolation backstop, not a role engine. In particular, `GET /workspaces/{workspaceId}/members` for a guest returns only members who share at least one project with that guest.
+
+**Decision order.** Apply project visibility before consulting any action cell below. This also applies to admins, task links, search results, comments and activity. An admin outside a private project gets no project access. Workspace audit views may show governance events, but must filter private project content using the same predicate. If a project was deleted, restrict its retained project-specific details to workspace owners. Keep a project reference in event metadata for classification after foreign keys are cleared.
 
 ### 5.2 Permission Matrix
 
@@ -376,14 +394,18 @@ Every project has a `visibility` setting:
    ```sql
    SELECT user_id FROM workspace_members
    WHERE workspace_id = $1 AND role = 'owner'
+   ORDER BY user_id
    FOR UPDATE;
    ```
 
-   If the locked count is `1` and that row is the target, the API aborts with `409 Conflict` (`last_owner_required`). Similarly, user account deletion (`DELETE /api/v1/me`) locks the caller's `owner` memberships and aborts with `409 Conflict` (`sole_workspace_owner`) if the user is the sole `owner` of any workspace — requiring ownership transfer or workspace deletion first so `ON DELETE CASCADE` never leaves an ownerless workspace.
+   If the locked count is `1` and that row is the target, the API aborts with `409 Conflict` (`last_owner_required`). For account deletion (`DELETE /api/v1/me`), lock the caller’s user row before listing affected workspaces in UUID order. Set the transaction-local workspace for each in the same user-deletion transaction. Lock the full owner set for each workspace in that order. The operation aborts with `409 Conflict` (`sole_workspace_owner`) if the user is the sole `owner` of any workspace — requiring ownership transfer or workspace deletion first so `ON DELETE CASCADE` never leaves an ownerless workspace.
+
+   **Lock order for membership changes.** For existing workspaces, lock affected owner sets in workspace UUID order, then remaining membership rows in user ID order, then the project and tasks. Acquire locks before counting owners or changing roles. Recheck the live role under the lock. Treat a deadlock or serialization failure as a failed transaction and retry only the entire safe operation with a bounded budget.
+
 2. **Privilege Escalation Prevention**: An `admin` may never invite, promote, demote, or remove an `owner`, and may never delete the workspace.
 3. **Anti-Enumeration (`404` vs `403`)**: Requests to a workspace ID the caller does not belong to — or a private project the caller cannot access — return **`404 Not Found`** so IDs cannot be probed. Requests where the resource is visible to the caller but the action requires a higher role return **`403 Forbidden`**.
 4. **Target-Role Rules on Member Mutations**: An `admin` can change roles between `admin`/`member`/`guest` and remove `admin`/`member`/`guest`, but may never target an `owner`, promote anyone to `owner`, or demote/remove the last owner. Only an `owner` may change `owner` membership, except that any member may remove themselves (leave) provided they are not the sole owner. These target-role rules are enforced in addition to the last-owner transaction lock.
-5. **Private-Project & Guest Scoping Is Application-Enforced**: RLS guarantees workspace/identity isolation; Go handlers must still apply project visibility, `project_members` membership, guest task/comment restrictions, and the guest member-directory “own project peers” filter on every path, including cross-project `GET /tasks` and activity feeds.
+5. **Private-Project & Guest Scoping Is Application-Enforced**: RLS enforces the scope supplied by the transaction; Go handlers must still apply project visibility, `project_members` membership, guest task/comment restrictions, and the guest member-directory “own project peers” filter on every path, including cross-project `GET /tasks` and activity feeds.
 
 ---
 
@@ -463,7 +485,7 @@ erDiagram
     }
 
     project_members {
-        uuid workspace_id PK
+        uuid workspace_id FK
         uuid project_id PK
         uuid user_id PK
         timestamptz added_at
@@ -479,6 +501,7 @@ erDiagram
         text status
         text priority
         text position
+        bigint version
         uuid reporter_id FK
         uuid assignee_id FK
         date due_date
@@ -513,7 +536,7 @@ erDiagram
     }
 ```
 
-### 6.2 Key PostgreSQL 19+ Declarative Schema Specification
+### 6.2 Key PostgreSQL 19 Declarative Schema Specification
 
 > The DDL excerpts below specify structural constraints, composite tenant foreign keys, partial indexes, and RLS policies. Actual SQL migration files will be created during implementation.
 
@@ -577,7 +600,7 @@ CREATE UNIQUE INDEX idx_workspace_invites_pending
 CREATE TABLE projects (
     id           uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-    key          text NOT NULL CHECK (key ~ '^[A-Z][A-Z0-9]{1,9}$'), -- Immutable after creation so ENG-42 references never break
+    key          text NOT NULL CHECK (key ~ '^[A-Z][A-Z0-9]{1,9}$'), -- Immutable for the life of this project
     name         text NOT NULL CHECK (char_length(name) BETWEEN 1 AND 100),
     description  text CHECK (char_length(description) <= 2000),
     visibility   text NOT NULL DEFAULT 'workspace' CHECK (visibility IN ('workspace', 'private')),
@@ -619,6 +642,7 @@ CREATE TABLE tasks (
     priority     text NOT NULL DEFAULT 'none'
                  CHECK (priority IN ('none', 'low', 'medium', 'high', 'urgent')),
     position     text COLLATE "C" NOT NULL,
+    version      bigint NOT NULL DEFAULT 1 CHECK (version > 0),
     reporter_id  uuid REFERENCES users(id) ON DELETE SET NULL,
     assignee_id  uuid,
     due_date     date,
@@ -626,6 +650,7 @@ CREATE TABLE tasks (
     archived_at  timestamptz,
     created_at   timestamptz NOT NULL DEFAULT now(),
     updated_at   timestamptz NOT NULL DEFAULT now(),
+    CHECK ((status = 'done') = (completed_at IS NOT NULL)),
     UNIQUE (id, workspace_id),
     CONSTRAINT idx_tasks_project_num UNIQUE (project_id, number),
     FOREIGN KEY (project_id, workspace_id)
@@ -670,7 +695,7 @@ CREATE TABLE activity_logs (
 
 #### Why Composite Tenant Foreign Keys Matter
 
-Every child table stores `workspace_id` directly for join-free O(1) RLS predicates **and** enforces composite foreign keys such as `(project_id, workspace_id) -> projects(id, workspace_id)`. This makes it **mathematically impossible** to create a task in Workspace A referencing a project or assignee in Workspace B — even if RLS were disabled during a maintenance script. Using PostgreSQL 19 column-targeted `ON DELETE SET NULL (assignee_id)` (a feature available since PostgreSQL 15) ensures removing a member from a workspace automatically unassigns their tasks without ever attempting to null out `workspace_id`. The same column-targeted action on `activity_logs.project_id`/`task_id` preserves append-only audit rows when projects or tasks are deleted.
+A composite reference checks both the parent ID and its workspace. A task must point to a project in that workspace. An assignee must be a workspace member. Project visibility and eligibility for assignment are still service decisions. Column-targeted `ON DELETE SET NULL (assignee_id)` preserves the workspace key on membership removal. Equivalent targeted actions let audit rows survive project and task deletion. Global user references alone do not establish membership.
 
 > **UUID note:** `gen_random_uuid()` produces UUIDv4; the UUIDv7-looking values in §8 are illustrative only. If time-ordered UUIDv7 is preferred for index locality, generate it in Go and insert it explicitly (the `uuid` columns accept any valid UUID).
 
@@ -679,11 +704,11 @@ Every child table stores `workspace_id` directly for join-free O(1) RLS predicat
 | Index Name | Definition | Primary Access Pattern |
 | --- | --- | --- |
 | `idx_projects_ws_status` | `(workspace_id, status)` | Workspace project directory filtered by status (`active`, `paused`, `completed`, `archived`) |
-| `idx_tasks_board` | `(workspace_id, project_id, status, position) WHERE archived_at IS NULL` | Kanban board fetch ordered by column and fractional position |
-| `idx_tasks_my_tasks` | `(workspace_id, assignee_id, status, updated_at DESC) WHERE archived_at IS NULL` | Cross-project "My Tasks" inbox |
-| `idx_tasks_project_num` | `UNIQUE (project_id, number)` (created by the named table constraint on `tasks`) | Direct lookup for `ENG-42` and by-number resolution |
+| `idx_tasks_board` | `(workspace_id, project_id, status, position, id) WHERE archived_at IS NULL` | Kanban board fetch ordered by column and fractional position |
+| `idx_tasks_my_tasks` | `(workspace_id, assignee_id, updated_at DESC, id DESC) WHERE archived_at IS NULL` | Cross-project "My Tasks" inbox |
+| `idx_tasks_project_num` | `UNIQUE (project_id, number)` (created by the named table constraint on `tasks`) | Resolve `ENG-42` after finding its project |
 | `idx_project_members_workspace_user` | `(workspace_id, user_id)` | Guest "project peers" and user project-access lookups |
-| `idx_comments_task` | `(workspace_id, task_id, created_at ASC) WHERE deleted_at IS NULL` | Task comment thread |
+| `idx_comments_task` | `(workspace_id, task_id, created_at ASC, id ASC) WHERE deleted_at IS NULL` | Task comment thread |
 | `idx_activity_ws_feed` | `(workspace_id, created_at DESC, id DESC)` | Cursor-paginated workspace audit log |
 | `idx_activity_project_feed` | `(workspace_id, project_id, created_at DESC, id DESC) WHERE project_id IS NOT NULL` | Cursor-paginated project activity feed |
 | `idx_activity_task_feed` | `(workspace_id, task_id, created_at ASC, id ASC) WHERE task_id IS NOT NULL` | Per-task chronological history |
@@ -772,7 +797,7 @@ CREATE POLICY activity_tenant_insert ON activity_logs FOR INSERT
 -- REVOKE UPDATE, DELETE ON activity_logs FROM tessera_app;
 ```
 
-> **Performance Note (`InitPlan` Optimization):** Wrapping `NULLIF(current_setting(...), '')::uuid` inside a scalar `(SELECT ...)` tells the PostgreSQL query planner to execute and cast the tenant UUID **once per query (`InitPlan`)** instead of re-evaluating `current_setting()` on every scanned row. Combined with leading `workspace_id` composite indexes, PostgreSQL pushes the RLS filter straight into the B-tree index scan with negligible overhead.
+**Plan check.** PostgreSQL may use an InitPlan for an uncorrelated scalar subquery. Confirm the actual plan with `EXPLAIN (ANALYZE, BUFFERS)` on representative reads as `tessera_app`. Small tables may favor sequential scans. Measure before adding indexes.
 
 ---
 
@@ -791,17 +816,21 @@ RETURNING key, task_seq;
 
 - PostgreSQL's row lock on the single `projects` row serializes concurrent task creation inside the **same** project without blocking other projects or workspaces.
 - Deleted/archived tasks never reuse numbers while their project exists, keeping historical references stable. Archiving a project via `status = 'archived'` is the safe way to preserve `ENG-42` references; permanent project deletion removes its tasks and allows the project key to be reused later by a new project.
-- Project `key` is immutable after creation (only `name`, `description`, `visibility`, `status`, and `lead_id` are mutable via `PATCH`) so `ENG-42` links and commit references never break.
+- Project `key` is immutable during the project lifetime. Persist UUIDs for durable references. A human key may be reused after a permanent project deletion.
 
 ### 7.2 Kanban Drag-and-Drop Ordering (Lexicographical Fractional Indexing)
 
-Naive integer `rank` columns force updating `O(N)` rows on every card move. Tessera stores `position TEXT COLLATE "C"` using **base-62 lexicographical fractional indexing** (`0-9`, `A-Z`, `a-z`):
+Tessera stores `position TEXT COLLATE "C"` using base-62 lexicographical fractional indexing (`0-9`, `A-Z`, `a-z`). This avoids renumbering a whole column in the common case. Finding neighbors, validating permissions and waiting for locks still cost time.
 
 - Initial cards append with keys such as `"a0"`, `"a1"`, `"a2"`.
-- Moving a card between `"a0"` and `"a1"` computes a lexicographical midpoint key (e.g., `"a0V"`) in Go — updating **exactly 1 row** (`O(1)` write).
+- Moving a card between `"a0"` and `"a1"` computes a lexicographical midpoint key (e.g., `"a0V"`) in Go — normally updating one task row plus its activity event when applicable.
 - Moving to the top or bottom computes a predecessor/successor relative to the single boundary card.
 - **Degenerate-Growth Guard**: Repeatedly inserting cards between the exact same two neighbors eventually lengthens the key. When a newly computed `position` exceeds `32` characters, the transaction executes a single-column rebalance that assigns fresh evenly spaced keys to active tasks in that `(project_id, status)` column only.
 - **Tie-breaker**: Board queries sort by `ORDER BY position ASC, id ASC` for deterministic ordering even under rare concurrent drops.
+
+**Concurrent moves.** After membership checks, serialize board-order changes by locking the project row before the task rows. Creation, moves, archive, restore, deletion and rebalance share that order. Re-read the task and destination after acquiring the lock. Check the supplied `expected_version` against the locked task. Exclude the moving card from the ordered active column. Two supplied neighbors must still be adjacent. With one neighbor, find the other bound on the server. For a move without neighbors, append. Rebalance and recompute when adjacent keys are equal or no representable midpoint fits.
+
+For PATCH, archive and restore, a stale version or changed gap returns `409 board_conflict`. A successful edit increments `version` and returns the canonical task. Rebalancing other rows changes internal positions only. Revalidate the affected columns after a move. Keep the critical section free of network calls. Revisit finer locking only if measurements warrant it.
 
 ### 7.3 Task Status Lifecycle
 
@@ -838,7 +867,7 @@ sequenceDiagram
     Admin->>API: POST /api/v1/workspaces/:id/invites { email, role }
     API->>DB: WithTenantTx: Revoke stale pending invite, insert SHA-256(rawToken), append activity_logs (invite.created)
     API->>Mail: After commit, send email with link /invites/{rawToken}
-    Note over API,Mail: SMTP failure does not roll back the pending invite. Failure is logged/retried, or admin can revoke and re-invite.
+    Note over API,Mail: SMTP failure does not roll back the pending invite. Log delivery failure without the token. The admin can revoke and re-invite.
     API-->>Admin: 201 Created
 
     Invitee->>API: GET /api/v1/invites/{rawToken}
@@ -848,11 +877,11 @@ sequenceDiagram
     Note over Invitee,API: Invitee logs in or registers with matching email
     Invitee->>API: POST /api/v1/invites/{rawToken}/accept (HttpOnly Cookie + X-CSRF-Token)
     API->>DB: Lookup by hash, validate pending/not expired/revoked/accepted & case-insensitive email match
-    API->>DB: WithTenantTx(invite.workspace_id, user.id): lock invite row, insert workspace_members, conditionally set accepted_at, log member.joined
+    API->>DB: Acceptance transaction: set local IDs, lock and recheck invite, insert membership, mark accepted, log member.joined
     API-->>Invitee: 200 OK { workspace_id, workspace_slug, role }
 ```
 
-> **Security Note**: Invitations verify exact case-insensitive email match between the authenticated user and `workspace_invites.email` so a forwarded invite link cannot be claimed by an unintended account. Invite acceptance is idempotent-safe under concurrency: the invite row is row-locked and `accepted_at` is updated conditionally only while still pending, preventing double-accept races. Public preview returns a masked `email_hint` (full email stays server-side for validation) and raw tokens are never logged.
+> **Security Note**: Invitations verify exact case-insensitive email match between the authenticated user and `workspace_invites.email`. The invitation link is delivered only to that mailbox. An email comparison by itself does not establish ownership of a mailbox. Invite acceptance is idempotent-safe under concurrency: the invite row is row-locked and `accepted_at` is updated conditionally only while still pending, preventing double-accept races. Public preview returns a masked `email_hint` (full email stays server-side for validation) and raw tokens are never logged.
 
 ---
 
@@ -860,11 +889,11 @@ sequenceDiagram
 
 ### 8.1 Design Conventions
 
-- **Base path**: `/api/v1` (versioned for non-breaking evolution).
+- **Base path** · Business routes use `/api/v1`. Mount `/healthz` and `/readyz` at the root. Neither probe requires a session.
 - **Resource identifiers**: API endpoints use **immutable UUIDs** (`{workspaceId}`, `{projectId}`, `{taskId}`, `{userId}`, `{inviteId}`, `{commentId}`) so slug renames never break client mutations or integrations. The SPA bootstraps from URL slugs via `GET /api/v1/workspaces/by-slug/{slug}` and can resolve human task keys via `GET /api/v1/workspaces/{workspaceId}/tasks/by-key/{taskKey}` (e.g., `ENG-42`).
 - **Payload casing**: Consistent `snake_case` JSON fields across all requests and responses.
 - **Timestamps**: RFC 3339 / ISO-8601 UTC (`2026-12-22T10:30:00Z`).
-- **Pagination**: Keyset cursor pagination (`?limit=50&cursor=<opaque>`, server-enforced max `limit=100`) for lists (tasks, comments, activity logs, members) — avoids `OFFSET` degradation on deep pages and prevents skipped/duplicated rows during concurrent inserts. Board/list task endpoints accept bounded pages per status instead of returning an unbounded project task set.
+- **Pagination** · Fetch up to `limit + 1` matching rows, return at most `limit` (default 50, maximum 100) and build the next cursor from the last returned row. Each list orders by its sort field and a unique ID. Board columns use `(position, id)` ascending, activity feeds use `(created_at, id)` in their documented direction. A cursor belongs to one scope, filter and ordering. Reset it when these change. Moving rows can cross a page boundary, so refresh affected pages after a board change.
 - **Error semantics**: Validation failures use `422` with field-level `details`; role failures `403`; non-member/inaccessible-resource IDs `404`; conflict/last-owner/pending-invite cases `409`; dependency outage (e.g., Redis unavailable on session endpoints) `503` with `Retry-After`.
 
 ### 8.2 Endpoint Catalog
@@ -882,7 +911,7 @@ sequenceDiagram
 | | `DELETE` | `/me` | Auth | Delete user account & revoke all Redis sessions (409 if sole owner of any workspace) |
 | **Workspaces** | `GET` | `/workspaces` | Auth | List workspaces user belongs to |
 | | `POST` | `/workspaces` | Auth | Create workspace (caller becomes `owner`) |
-| | `GET` | `/workspaces/by-slug/{slug}` | Member+ | Resolve workspace UUID from URL slug |
+| | `GET` | `/workspaces/by-slug/{slug}` | Guest+ | Resolve workspace UUID from URL slug for any member, including guests |
 | | `GET` | `/workspaces/{workspaceId}` | Guest+ | Get workspace metadata & caller's role |
 | | `PATCH` | `/workspaces/{workspaceId}` | Admin+ | Update workspace name, slug, description, or `logo_url` |
 | | `DELETE` | `/workspaces/{workspaceId}` | Owner | Delete workspace and all tenant data |
@@ -894,7 +923,7 @@ sequenceDiagram
 | | `DELETE` | `/workspaces/{workspaceId}/invites/{inviteId}` | Admin+ | Revoke pending invite (sets `revoked_at`) |
 | | `GET` | `/invites/{token}` | Public | Preview invite metadata (masked `email_hint`, workspace, role, expiry; never raw tokens/member data) |
 | | `POST` | `/invites/{token}/accept` | Auth | Atomically accept pending invite (matching email required; row-locked) |
-| **Projects** | `GET` | `/workspaces/{workspaceId}/projects` | Guest+ | List accessible projects (cursor-paginated) |
+| **Projects** | `GET` | `/workspaces/{workspaceId}/projects` | Guest+ | List accessible projects. Optional exact `?key=ENG` filters before pagination and returns zero or one visible project in the same list envelope. |
 | | `POST` | `/workspaces/{workspaceId}/projects` | Member+ | Create project; creator auto-added to `project_members` and defaults to lead unless `lead_id` supplied |
 | | `GET` | `/workspaces/{workspaceId}/projects/{projectId}` | Guest+ | Get project details (visibility enforced) |
 | | `PATCH` | `/workspaces/{workspaceId}/projects/{projectId}` | Lead / Admin+ | Update project name/description/visibility/status/lead; lead must be non-guest project member; key immutable |
@@ -907,7 +936,7 @@ sequenceDiagram
 | | `POST` | `/workspaces/{workspaceId}/projects/{projectId}/tasks` | Guest+ | Create task (atomic `task_seq`; guest must be in assigned project) |
 | | `GET` | `/workspaces/{workspaceId}/tasks/by-key/{taskKey}` | Guest+ | Resolve human key like `ENG-42` to task details (project visibility enforced) |
 | | `GET` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ | Get task details |
-| | `PATCH` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ (scoped) | Update fields, change status, or move on Kanban board |
+| | `PATCH` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ (scoped) | Require `expected_version` for edits and moves. Return the updated task with its new version. |
 | | `POST` | `/workspaces/{workspaceId}/tasks/{taskId}/archive` | Reporter (member) / Admin+ | Soft-archive task (sets `archived_at`) |
 | | `POST` | `/workspaces/{workspaceId}/tasks/{taskId}/restore` | Reporter (member) / Admin+ | Restore soft-archived task (clears `archived_at`) |
 | | `DELETE` | `/workspaces/{workspaceId}/tasks/{taskId}` | Reporter (member) / Admin+ | Permanently delete task (audit rows preserved) |
@@ -923,19 +952,20 @@ sequenceDiagram
 
 ### 8.3 Contract Examples
 
-#### Move Task on Kanban Board (`PATCH /api/v1/workspaces/{workspaceId}/tasks/{taskId}`)
+#### Move a Task on the Kanban Board (`PATCH /api/v1/workspaces/{workspaceId}/tasks/{taskId}`)
 
 Request:
 
 ```json
 {
+  "expected_version": 7,
   "status": "in_review",
   "after_task_id": "01941f90-2b3a-7c10-9a11-4f8b2c0d1e22",
   "before_task_id": "01941f90-2b3a-7c10-9a11-8e7d6c5b4a33"
 }
 ```
 
-> The client sends neighbor IDs (`after_task_id`, `before_task_id`) rather than raw fractional-index strings. The Go server reads neighbor positions inside the transaction, computes the midpoint safely (triggering column rebalance if needed), updates `status` + `position` + `completed_at` (stamped on entering `done`, cleared on leaving `done`), and logs `task.status_changed` when status changed. Both neighbor IDs must reference active tasks in the same project and target status; invalid/foreign/archived neighbors are rejected with `422` (or `404` if outside the caller's scope), and supplying both neighbors must satisfy `position(after) < position(before)`. If neither neighbor is supplied, the task is appended to the target column.
+> The client sends neighbor IDs (`after_task_id`, `before_task_id`) rather than raw fractional-index strings. The Go server reads neighbor positions inside the transaction, computes the midpoint safely (triggering column rebalance if needed), updates `status` + `position` + `completed_at` (stamped on entering `done`, cleared on leaving `done`), and logs `task.status_changed` when status changed. Both neighbor IDs must reference active tasks in the same project and target status; invalid/foreign/archived neighbors are rejected with `422` (or `404` if outside the caller's scope), and supplying both neighbors must satisfy `position(after) < position(before)`. For a status change with no neighbors, append to the destination. A field-only PATCH preserves order. An explicit move to the end of the same column sends both neighbor keys as JSON null. For archive and restore, include `expected_version` in the POST body. Check adjacency under the project lock.
 
 Response (`200 OK`):
 
@@ -951,6 +981,7 @@ Response (`200 OK`):
     "status": "in_review",
     "priority": "high",
     "position": "a0V",
+    "version": 8,
     "assignee_id": "01941f70-3333-7000-8000-000000000003",
     "reporter_id": "01941f70-3333-7000-8000-000000000004",
     "due_date": "2027-01-10",
@@ -962,7 +993,7 @@ Response (`200 OK`):
 }
 ```
 
-#### Cursor-Paginated List Response (`GET /api/v1/workspaces/{workspaceId}/activity?limit=2`)
+#### Cursor-Paginated List Response (`GET /api/v1/workspaces/{workspaceId}/activity?limit=1`)
 
 ```json
 {
@@ -1004,10 +1035,10 @@ The opaque cursor encodes base64url(`created_at|id`), enabling indexed seek scan
 | HTTP Status | Meaning in Tessera |
 | --- | --- |
 | `400 Bad Request` | Malformed JSON or invalid UUID/cursor syntax |
-| `401 Unauthorized` | Missing, invalid, or expired access JWT / refresh token; refresh grace-window retry code (`refresh_retry`) may be returned without revoking the family |
+| `401 Unauthorized` | `access_required` for missing or expired access on protected requests. Invalid login credentials and terminal refresh rejection have distinct codes. A successful in-grace renewal returns 200. |
 | `403 Forbidden` | Authenticated member can see resource, lacks permission for action |
 | `404 Not Found` | Resource missing, non-member workspace ID, or inaccessible private project (anti-enumeration) |
-| `409 Conflict` | Duplicate slug/project key, pending invite exists, `last_owner_required`, `sole_workspace_owner` |
+| `409 Conflict` | Duplicate slug/project key, pending invite exists, `last_owner_required`, `sole_workspace_owner`, `board_conflict` |
 | `422 Unprocessable Entity` | Field validation error (`details` maps field name -> message); includes invalid task move neighbors |
 | `429 Too Many Requests` | Rate limit exceeded (includes `Retry-After`) |
 | `500 Internal Server Error` | Unexpected server failure (generic envelope; details/stack traces never exposed) |
@@ -1026,7 +1057,7 @@ The opaque cursor encodes base64url(`created_at|id`), enabling indexed seek scan
 | `/:workspaceSlug/my-tasks` | Cross-project My Tasks | Default workspace landing view |
 | `/:workspaceSlug/projects` | Projects directory | Shows visibility badges (`workspace` / `private`) |
 | `/:workspaceSlug/projects/:projectKey/board` | Kanban board | Columns per status with optimistic drag-and-drop |
-| `/:workspaceSlug/projects/:projectKey/tasks/:taskNumber` | Task detail view/drawer | Resolves task via `by-key`/`by-number` API; description, comments, inline status/assignee, task activity |
+| `/:workspaceSlug/projects/:projectKey/tasks/:taskNumber` | Task detail view/drawer | Resolve `ENG` and `42` via `tasks/by-key/ENG-42`. Description, comments, inline status/assignee, task activity |
 | `/:workspaceSlug/settings/members` | Members & Invites | Role management, invite creation/revocation |
 | `/:workspaceSlug/settings/general` | Workspace settings | Rename, slug change, delete (owner only) |
 | `/:workspaceSlug/settings/activity` | Audit log | Admin/Owner cursor-paginated governance feed |
@@ -1036,16 +1067,18 @@ The opaque cursor encodes base64url(`created_at|id`), enabling indexed seek scan
 1. **Cookie Session & HTTP Client Layer (Zero JS Token Storage)**:
    - JavaScript never reads or stores `access_token` or `refresh_token` (`HttpOnly` cookies are managed automatically by the browser); React stores only non-sensitive current-user profile metadata fetched from `GET /api/v1/me`.
    - Shared fetch wrapper sends `credentials: 'include'`, reads the non-`HttpOnly` `csrf_token` cookie, and attaches `X-CSRF-Token` on all mutating requests (`POST`, `PUT`, `PATCH`, `DELETE`).
-   - Implements a **single-flight refresh queue**: if five parallel requests return `401` (`token_expired`) when the 15-minute `access_token` cookie expires, only **one** `POST /api/v1/auth/refresh` request fires. The other four await the same promise and retry once after the fresh cookies are set. Refresh is coordinated across browser tabs with `navigator.locks` (Web Locks API) and `BroadcastChannel` so two tabs do not rotate the same token concurrently.
-   - Refresh responses rotate `csrf_token`; before retrying queued mutations the fetch wrapper re-reads the updated cookie so retries send the current `X-CSRF-Token`. A `401 refresh_retry` within the server grace window is retried once; a revocation/expired-session response clears the query cache and redirects to `/login`.
+   - Share one in-flight promise per signed-in browser context. Only a protected request rejected before handler execution with `401 access_required` can enter renewal. Exclude login, registration and refresh itself. Use a same-origin Web Lock where available. Once inside the lock, recheck `GET /me` with automatic renewal disabled, because another tab may have finished. A BroadcastChannel can signal changes without carrying cookie values.
+   - After success re-read the CSRF cookie, verify the original identity and workspace are still current, then retry each eligible request at most once. A terminal refresh 401 ends the local session. A 503 preserves local state and shows temporary unavailability. Never automatically replay a write whose outcome is unknown after a transport timeout.
 2. **Server State (TanStack Query)**:
    - Structured query keys prevent cross-workspace cache collisions:
      - `['workspace', workspaceId, 'projects']`
      - `['workspace', workspaceId, 'projects', projectId, 'tasks', filters]`
      - `['workspace', workspaceId, 'tasks', taskId, 'comments']`
-   - Switching workspaces or logging out purges tenant-scoped cache entries cleanly.
-   - Kanban drag-and-drop uses **optimistic cache updates** with automatic rollback if the `PATCH` fails.
+   - Cancel old scoped queries, pass the query signal to fetch and remove old data on workspace change. Clear the whole client on identity change. Capture the initiating identity and workspace in each mutation, then ignore late callbacks if the scope changed. Do not carry placeholder data between tenants.
+   - For V1 allow one in-flight move per board per tab. Cancel source and destination reads, snapshot the affected pages, then apply the optimistic move. Send neighbor IDs and the task version. On a confirmed failure restore only that snapshot while the originating scope is still active. On conflict refetch both columns. On an ambiguous network result reconcile with the server before allowing another move. Invalidate task detail and My Tasks as well.
 3. **Ephemeral UI State**: Active filters, sidebar collapse, modal state, and draft comment inputs.
+
+**Cold navigation.** Opening `/acme/projects/ENG/board` in a fresh tab must work with an empty cache. Resolve `acme` through the slug endpoint, then request `GET /api/v1/workspaces/{workspaceId}/projects?key=ENG`. Treat an empty list as unavailable. Use the returned UUID for column requests, mutations and query keys. Do not scan paginated directory pages. A task deep link can use the workspace-scoped task key directly.
 
 ### 9.3 UI Permission Gating vs. Enforcement
 
@@ -1066,7 +1099,7 @@ tessera/
 │   ├── config/                # Typed environment config loading & validation
 │   ├── server/                # Router setup, HTTP timeouts, health probes
 │   ├── middleware/            # Recoverer, RequestID, Logger, CORS, RateLimit, CSRF, Auth, RBAC
-│   ├── db/                    # pgxpool init, WithTenantTx / WithUserTx helpers
+│   ├── database/              # pgxpool init, WithTenantTx / WithUserTx helpers
 │   ├── redis/                 # Redis 8 client, atomic Lua session rotation & rate limiter
 │   ├── auth/                  # Argon2id, Ed25519 JWT, cookie & CSRF helpers, refresh rotation, password change
 │   ├── user/                  # Profile management
@@ -1079,16 +1112,20 @@ tessera/
 ├── web/                       # React + JavaScript + Vite SPA
 ├── docs/
 │   └── system-design-v1.md    # This document
-├── docker-compose.yml         # Local dev stack (postgres, redis, mailpit, migrate, api, web)
+├── compose.yaml               # Local dev stack (db, redis, mailpit, migrate, api, web)
 ├── LICENSE
 └── README.md
 ```
 
 ### 10.2 Local Development Topology (Docker Compose)
 
+**Build up the stack in stages.** Lesson 04 runs only `db` in Compose and Go on the host. Mount `pgdata19:/var/lib/postgresql`. The version 19 image places data beneath that mount. A host process uses `127.0.0.1:55432`, while a sibling container uses `db:5432`. Start the lab on a new volume. Preserve older volumes and migrate useful data separately.
+
+The bootstrap account creates a restricted `tessera_app` for the first ping. Lesson 05 adds the migration owner and grants. Keep `DATABASE_URL` for runtime and `MIGRATION_DATABASE_URL` for the one-shot command. The migration URL never enters the API container. Lesson 09 adds Redis, Lesson 11 adds Mailpit, and the full stack below is the delivery target. In the final stack, the migration command depends on a healthy `db`. Use the Vite proxy for `/api/v1` and a same-origin HTTPS entry point when exercising Secure cookies.
+
 | Service | Image / Runtime | Purpose |
 | --- | --- | --- |
-| `postgres` | `postgres:19-alpine` | Primary DB initialized with `tessera_migrator` (`BYPASSRLS`, migration-only) and `tessera_app` (`NOBYPASSRLS`, runtime-only) roles; named volume `pgdata:/var/lib/postgresql/data` |
+| `db` | `postgres:19-alpine` | Primary DB initialized with `tessera_migrator` (`BYPASSRLS`, migration-only) and `tessera_app` (`NOBYPASSRLS`, runtime-only) roles; named volume `pgdata19:/var/lib/postgresql` |
 | `redis` | `redis:8-alpine` | Refresh token sessions & rate limiting (AOF enabled: `--appendonly yes --appendfsync everysec`); named volume `redisdata:/data` so sessions survive container recreation |
 | `mailpit` | `axllent/mailpit` | Captures outbound invite emails locally with a web inbox UI |
 | `migrate` | Go migration command | One-shot service connecting as `tessera_migrator` to apply versioned up/down SQL migrations; exits 0 before `api` starts |
@@ -1100,7 +1137,7 @@ tessera/
 ### 10.3 Observability & Security Hardening Checklist
 
 - **Structured Logging (`log/slog`)**: JSON output including `request_id`, `user_id`, `workspace_id`, `route` (matched template), `status`, `duration_ms`. Passwords, JWTs, refresh tokens, CSRF cookies, auth headers, and raw invite tokens are **never** logged; token-bearing paths log only redacted route templates (`/api/v1/invites/:token`).
-- **Health Probes**: `/healthz` checks process liveness; `/readyz` checks PostgreSQL and Redis connectivity with short timeouts (returns `503` when either dependency is unavailable, including when Redis fail-closed session/rate-limit behavior is active).
+- **Health Probes**: `/healthz` checks process liveness; `/readyz` checks PostgreSQL in Lesson 04 and adds Redis in Lesson 09 under one shared short request deadline (returns `503` when either dependency is unavailable, including when Redis fail-closed session/rate-limit behavior is active).
 - **HTTP Limits**: Explicit server `ReadHeaderTimeout`, `ReadTimeout`, `WriteTimeout`, `IdleTimeout`, and request body cap (`1 MiB` default) via `http.MaxBytesReader`; password payloads are additionally capped at 128 characters before Argon2id.
 - **Rate Limiting**: Redis-backed stricter bucket on `/api/v1/auth/*` and `/invites/*` (mitigating brute force and token probing); higher sustained per-user bucket for authenticated API traffic. Redis failure fails closed with `503` rather than silently disabling limits.
 - **Security Headers**: CSP, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Permissions-Policy`, and HSTS in production.
@@ -1132,24 +1169,31 @@ tessera/
 
 - **Context**: Multi-tenant data leaks are catastrophic, yet schema-per-tenant adds migration and pooling overhead at 1,000+ workspaces.
 - **Decision**: Store `workspace_id` on every tenant table, enforce composite tenant foreign keys, run the app as a `NOBYPASSRLS` role, enable `FORCE ROW LEVEL SECURITY` on identity/workspace metadata/tenant tables, bind context with transaction-local `set_config(..., true)`, and restrict `SECURITY DEFINER` helpers to a `BYPASSRLS` definer owner. Make `activity_logs` append-only via privileges, policies, and preserving FKs (`SET NULL`).
-- **Consequences**: DB-enforced defense in depth with optimal pooling and single-schema migrations. Trade-off: every workspace-scoped query must run inside `WithTenantTx`, global auth lookups must use narrow `SECURITY DEFINER` helpers, and migrations/helpers require a trusted `BYPASSRLS` owner.
+- **Consequences**: DB-enforced defense in depth with optimal pooling and single-schema migrations. Trade-off: member operations require `WithTenantTx` and bootstrap operations require their own scoped transactions, global auth lookups must use narrow `SECURITY DEFINER` helpers, and migrations/helpers require a trusted `BYPASSRLS` owner.
 
 ### ADR-003: Cookie-Only Dual `HttpOnly` Cookies with `EdDSA` (`Ed25519`) Access JWT & Layered CSRF
 
 - **Context**: Pure stateless JWTs cannot revoke permissions promptly; storing tokens in `localStorage` exposes them to XSS; symmetric `HS256` requires sharing a single secret when splitting into microservices later.
 - **Decision**: Use cookie-only authentication with a 15-minute identity-only `EdDSA` (`Ed25519`) JWT in an `HttpOnly` `access_token` cookie (with `kid` header for rotation), a 14-day path-scoped rotated `refresh_token` `HttpOnly` cookie backed by Redis 8 (AOF) with bounded replay state, grace-window retry recovery, and family-based replay detection, and layered CSRF defense (`SameSite=Lax` + `Origin`/JSON media-type validation + stateless Double-Submit `X-CSRF-Token`). Password changes live under `/api/v1/auth` so the refresh cookie identifies the current family; resolve `workspace_members` live per request.
-- **Consequences**: Full XSS isolation for both tokens, compact `~250–300B` cookies, seamless public-key / JWKS verification for future microservices, and immediate RBAC revocation. Trade-off: requires explicit CSRF middleware, one indexed DB lookup per workspace-scoped request, single-flight + cross-tab refresh coordination in the SPA, and logout/password-change stop renewal immediately while existing 15-minute access JWTs expire naturally.
+- **Consequences**: HttpOnly limits direct JavaScript access to authentication cookies. Continue to protect the SPA itself. Membership is resolved on each scoped request. Trade-off: requires explicit CSRF middleware, one indexed DB lookup per workspace-scoped request, single-flight + cross-tab refresh coordination in the SPA, and logout/password-change stop renewal immediately while existing 15-minute access JWTs expire naturally.
 
 ### ADR-004: Lexicographical Fractional Indexing for Kanban Ordering
 
 - **Context**: Dragging cards on a Kanban board should be fast and avoid locking or rewriting dozens of rows per move.
 - **Decision**: Use `position TEXT COLLATE "C"` base-62 fractional indexing computed server-side from neighbor task IDs, with a length threshold rebalance (`> 32` chars).
-- **Consequences**: `O(1)` single-row writes for almost all drags and deterministic column ordering. Trade-off: slightly more complex midpoint helper and occasional single-column rebalance.
+- **Consequences**: One task row normally changes. Project-level serialization favors correctness over peak same-project write throughput. Trade-off: slightly more complex midpoint helper and occasional single-column rebalance.
 
 ### ADR-005: Redis 8 (AOF) for Refresh Token Sessions & Distributed Rate Limiting
 
 - **Context**: Refresh tokens expire automatically after 14 days and require atomic rotation + replay detection; API rate limiting should persist across restarts and scale cleanly across multiple Go API replicas in future deployments.
 - **Decision**: Store refresh-token families (`rt:<hash>`, `rt_family:<family_id>`, `user_families:<user_id>`) with at most the active token plus one bounded previous rotated token per family, and rate-limit buckets in Redis 8 with AOF persistence (`appendonly yes`, `appendfsync everysec`), using atomic Lua scripts for rotation/revocation/grace recovery and throttling.
-- **Consequences**: Zero expired-row cleanup jobs in PostgreSQL, bounded Redis memory, sub-millisecond session operations, restart durability via AOF (up to ~1s `everysec` loss on hard crash), and horizontally scalable rate limiting ready for V2/V3 (Pub/Sub, RBAC caching). Trade-off: adds one extra stateful container to deploy, requires explicit fail-closed Redis failure handling on session/rate-limited endpoints, and needs grace-window tuning for lost refresh responses/multi-tab races.
+- **Consequences**: Zero expired-row cleanup jobs in PostgreSQL, bounded token history per family, restart recovery via AOF with possible loss of recent writes on a hard crash, and horizontally scalable rate limiting ready for V2/V3 (Pub/Sub, RBAC caching). Trade-off: adds one extra stateful container to deploy, requires explicit fail-closed Redis failure handling on session/rate-limited endpoints, and needs grace-window tuning for lost refresh responses/multi-tab races.
 
 ---
+
+## Implementation references
+
+- [PostgreSQL image and data directory](https://hub.docker.com/_/postgres) and [supported releases](https://www.postgresql.org/support/versioning/)
+- [PostgreSQL row security](https://www.postgresql.org/docs/19/ddl-rowsecurity.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html), [function ownership](https://www.postgresql.org/docs/19/sql-createfunction.html) and [locking](https://www.postgresql.org/docs/19/explicit-locking.html)
+- [Redis persistence trade-offs](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) and [OWASP CSRF guidance](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
+- [Web Locks API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API) and [TanStack Query optimistic updates](https://tanstack.com/query/latest/docs/framework/react/guides/optimistic-updates)
