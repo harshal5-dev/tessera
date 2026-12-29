@@ -8,5 +8,8 @@ fmt:
 vet: fmt
 	go vet ./...
 
+test: vet
+	go test ./...
+
 run: vet
 	go run ./cmd/api
