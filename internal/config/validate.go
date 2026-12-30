@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 func (c Config) Validate() error {
@@ -38,6 +39,26 @@ func (c Config) Validate() error {
 			"config: PORT must be between 1 and 65535, got %d",
 			c.HTTP.Port,
 		))
+	}
+
+	limits := []struct {
+		name  string
+		value time.Duration
+	}{
+		{"HTTP_HEADER_TIMEOUT", c.HTTP.ReadHeaderTimeout},
+		{"HTTP_READ_TIMEOUT", c.HTTP.ReadTimeout},
+		{"HTTP_WRITE_TIMEOUT", c.HTTP.WriteTimeout},
+		{"HTTP_IDLE_TIMEOUT", c.HTTP.IdleTimeout},
+		{"SHUTDOWN_TIMEOUT", c.HTTP.ShutdownTimeout},
+	}
+
+	for _, limit := range limits {
+		if limit.value <= 0 {
+			errs = append(errs, fmt.Errorf(
+				"config: %s must be positive, got %s",
+				limit.name, limit.value,
+			))
+		}
 	}
 
 	return errors.Join(errs...)

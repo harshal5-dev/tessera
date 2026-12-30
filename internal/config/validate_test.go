@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidate(t *testing.T) {
@@ -13,7 +14,12 @@ func TestValidate(t *testing.T) {
 			LogLevel: "info",
 		},
 		HTTP: HTTPConfig{
-			Port: 8080,
+			Port:              8080,
+			ReadHeaderTimeout: time.Second,
+			ReadTimeout:       time.Second,
+			WriteTimeout:      time.Second,
+			IdleTimeout:       time.Second,
+			ShutdownTimeout:   time.Second,
 		},
 	}
 
@@ -39,5 +45,16 @@ func TestValidate(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "APP_NAME") || !strings.Contains(err.Error(), "APP_LOG_LEVEL") {
 		t.Errorf("expected name and level errors, got %v", err)
+	}
+}
+
+func TestRejectZeroShutdownTimeout(t *testing.T) {
+	_, err := load(t.TempDir(), map[string]string{
+		"APP_NAME":         "tessera",
+		"SHUTDOWN_TIMEOUT": "0s",
+	})
+
+	if err == nil || !strings.Contains(err.Error(), "SHUTDOWN_TIMEOUT") {
+		t.Fatalf("expected shutdown timeout error, got %v", err)
 	}
 }
