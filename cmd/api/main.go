@@ -1,17 +1,40 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"tessera/internal/config"
-	"time"
+	"tessera/internal/database"
+	"tessera/internal/store"
 )
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatalf("server failed: %v", err)
+	}
+	log.Print("server stopped cleanly")
+}
+
+func run() error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("load config: %v", err)
+		return err
+	}
+
+	ctx := context.Background()
+	pool, err := database.Open(ctx, cfg.Database.URL)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+
+	st := store.New(pool)
+	if err := st.Ping(ctx); err != nil {
+		log.Print("database unavailable at startup")
+	} else {
+		log.Print("database connected")
 	}
 
 	mux := http.NewServeMux()
@@ -34,21 +57,7 @@ func main() {
 		}
 	})
 
-	mux.HandleFunc("GET /slow", func(w http.ResponseWriter, r *http.Request) {
-		log.Print("slow request started")
-		timer := time.NewTimer(5 * time.Second)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-			w.Header().Set("Content-Type", "text/plain")
-			_, err := w.Write([]byte("finished\n"))
-			if err != nil {
-				log.Printf("slow response: %v", err)
-			}
-		case <-r.Context().Done():
-			return
-		}
-	})
+	mux.HandleFunc("GET /readyz", readiness(st))
 
 	addr := cfg.HTTP.Addr()
 	h := cfg.HTTP
@@ -67,8 +76,5 @@ func main() {
 		srv.ReadHeaderTimeout, srv.ReadTimeout,
 		srv.WriteTimeout, srv.IdleTimeout)
 
-	if err := serve(srv, h.ShutdownTimeout); err != nil {
-		log.Fatalf("server failed %v", err)
-	}
-	log.Print("server stopped cleanly")
+	return serve(srv, h.ShutdownTimeout)
 }

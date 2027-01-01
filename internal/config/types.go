@@ -11,8 +11,9 @@ const (
 )
 
 type Config struct {
-	App  AppConfig
-	HTTP HTTPConfig
+	App      AppConfig
+	HTTP     HTTPConfig
+	Database DatabaseConfig
 }
 
 type AppConfig struct {

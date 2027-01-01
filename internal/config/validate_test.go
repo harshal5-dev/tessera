@@ -21,6 +21,7 @@ func TestValidate(t *testing.T) {
 			IdleTimeout:       time.Second,
 			ShutdownTimeout:   time.Second,
 		},
+		Database: DatabaseConfig{URL: localDatabaseURL},
 	}
 
 	for _, tc := range []struct {

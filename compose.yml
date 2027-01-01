@@ -1,0 +1,30 @@
+services:
+  db:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: tessera
+      POSTGRES_PASSWORD: local_lesson
+      POSTGRES_DB: tessera
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - pgdata19:/var/lib/postgresql
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "pg_isready",
+          "-h",
+          "127.0.0.1",
+          "-U",
+          "tessera",
+          "-d",
+          "tessera",
+        ]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  pgdata19:

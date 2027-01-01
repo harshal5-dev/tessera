@@ -61,5 +61,9 @@ func (c Config) Validate() error {
 		}
 	}
 
+	if strings.TrimSpace(c.Database.URL) == "" {
+		errs = append(errs, errors.New("config: DATABASE_URL must not be blank"))
+	}
+
 	return errors.Join(errs...)
 }

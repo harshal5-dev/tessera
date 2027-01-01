@@ -26,6 +26,12 @@ func load(dir string, envMap map[string]string) (Config, error) {
 		return Config{}, err
 	}
 
+	if appEnv == EnvDevelopment {
+		if _, exists := envMap["DATABASE_URL"]; !exists {
+			envMap["DATABASE_URL"] = localDatabaseURL
+		}
+	}
+
 	var cfg Config
 	opts := env.Options{Environment: envMap}
 	if err := env.ParseWithOptions(&cfg, opts); err != nil {

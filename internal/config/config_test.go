@@ -130,8 +130,9 @@ func TestProductionSkipsDotEnv(t *testing.T) {
 		"PORT=7000\n"
 	writeEnvFile(t, dir, ".env", content)
 	cfg, err := load(dir, map[string]string{
-		"APP_ENV":  EnvProduction,
-		"APP_NAME": "prod-tessera",
+		"APP_ENV":      EnvProduction,
+		"APP_NAME":     "prod-tessera",
+		"DATABASE_URL": "postgres://db.example.invalid/tessera",
 	})
 	if err != nil {
 		t.Fatalf("load: %v", err)
@@ -210,4 +211,15 @@ func TestResolveAppEnv(t *testing.T) {
 		t.Error("expected staging to be rejected")
 	}
 
+}
+
+func TestProductionRequiresDatabaseURL(t *testing.T) {
+	_, err := load(t.TempDir(), map[string]string{
+		"APP_ENV":  EnvProduction,
+		"APP_NAME": "tessera",
+	})
+
+	if err == nil || !strings.Contains(err.Error(), "DATABASE_URL") {
+		t.Fatalf("expected DATABASE_URL error, got %v", err)
+	}
 }
