@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -13,7 +13,7 @@ import (
 )
 
 func serve(srv *http.Server, grace time.Duration) error {
-	singles, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	serveErr := make(chan error, 1)
@@ -24,9 +24,9 @@ func serve(srv *http.Server, grace time.Duration) error {
 	select {
 	case err := <-serveErr:
 		return fmt.Errorf("listen: %w", err)
-	case <-singles.Done():
+	case <-signals.Done():
 		stop()
-		log.Printf("draining requests for up to %s", grace)
+		slog.Info("draining requests", "grace", grace.String())
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), grace)
@@ -34,7 +34,7 @@ func serve(srv *http.Server, grace time.Duration) error {
 
 	shutdownErr := srv.Shutdown(ctx)
 	if shutdownErr != nil {
-		log.Printf("shutdown failed, forcing close: %v", shutdownErr)
+		slog.Error("shutdown failed, forcing close")
 		shutdownErr = errors.Join(shutdownErr, srv.Close())
 	}
 

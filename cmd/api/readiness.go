@@ -2,9 +2,9 @@ package main
 
 import (
 	"context"
-	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
+	"tessera/internal/httpx"
 )
 
 type pinger interface {
@@ -21,13 +21,9 @@ func readiness(db pinger) http.HandlerFunc {
 			status = "not_ready"
 		}
 
-		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(code)
-
 		body := map[string]string{"status": status}
-		if err := json.NewEncoder(w).Encode(body); err != nil {
-			log.Printf("write readiness response: %v", err)
+		if err := httpx.WriteJSON(w, code, body); err != nil {
+			slog.Warn("readiness response failed", "request_id", httpx.RequestID(r.Context()))
 		}
 	}
 }

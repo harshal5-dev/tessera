@@ -7,10 +7,10 @@
 | **Project** | Tessera (Multi-Tenant Workspace, Project & Task Management Platform) |
 | **Version** | `1.0` — Foundation Release |
 | **Status** | V1 implementation plan · revised after design review |
-| **Primary Stack** | React + JavaScript · Go (REST API) · PostgreSQL 19 · Redis 8 (AOF) · Docker Compose |
+| **Primary Stack** | React + JavaScript · Go 1.27+ (REST API) · PostgreSQL 19 · Redis 8 (AOF) · Docker Compose |
 | **Multi-Tenancy Model** | Shared schema + denormalized `workspace_id` + Composite FKs + PostgreSQL Row-Level Security (RLS) |
 | **Auth Model** | Cookie-only Dual `HttpOnly` Cookies: 15m `EdDSA` (`Ed25519`) Access JWT + 14d Redis-backed rotated Refresh Token + Double-Submit CSRF |
-| **Last Updated** | 2026-12-29 |
+| **Last Updated** | 2027-01-02 |
 
 ---
 
@@ -36,8 +36,8 @@
 
 | Milestone | Decision to implement | Evidence before moving on |
 | --- | --- | --- |
-| Lessons 03 to 06 | Bounded HTTP lifecycle, PostgreSQL 19, migrations, scoped transactions | A pooled connection can serve two workspaces sequentially with the correct data each time. |
-| Lessons 07 to 10 | Identity, sessions, browser contract and Redis | Parallel requests share one renewal. An unavailable dependency is distinguishable from a signed-out user. |
+| Lessons 03 to 06 | Bounded HTTP lifecycle, PostgreSQL 19, migrations, scoped transactions and registration | A request carries a UUIDv4. Registration scopes the transaction and inserts the user with the same newly generated UUIDv7. |
+| Lessons 07 to 10 | Identity, sessions, browser contract, Redis and tenant isolation | Parallel requests share one renewal. A dependency outage is distinguishable from a signed-out user. Reusing a pooled connection across workspaces preserves isolation. |
 | Lessons 11 to 16 | Membership, invites, projects, board, comments and activity | A cold link resolves to the right project. Concurrent edits have a defined outcome. |
 | Lessons 17 to 20 | React integration, verification and deployment | One browser journey covers an invitation, a move, a reload and a workspace switch. |
 
@@ -87,7 +87,7 @@ Every incoming request flows through an ordered, deterministic middleware chain:
 Route `GET /healthz` and `GET /readyz` outside the authenticated and Redis-limited API group. Keep request IDs, recovery and logging on both. A liveness request must be able to complete during a dependency outage.
 
 1. **Recoverer**: Catches unexpected panics, logs stack trace with `request_id`, and returns a safe `500` JSON envelope without leaking internals.
-2. **RequestID**: Accepts valid inbound `X-Request-Id` or generates a UUIDv4/ULID; propagates via `context.Context` and response header.
+2. **RequestID** accepts exactly one `X-Request-Id` value in canonical lowercase UUIDv4 form (36 characters, RFC 9562 variant). For absent, repeated, malformed or wrong-version input, generate `uuid.NewV4().String()` using Go's standard library. Carry the chosen value in `context.Context`, the response header, access logs and any error envelope. Use it only for correlation.
 3. **StructuredLogger**: Emits one structured JSON access log (`log/slog`) on completion with `method`, `route` (matched route template), `status`, `duration_ms`, `request_id`, `user_id`, and `workspace_id` (identity values are read from request-scoped state populated by the inner auth/RBAC middleware). Raw paths are logged only when safe; token-bearing routes (`/invites/:token`, `/invites/:token/accept`) log the redacted route template only. Access logs are written after the inner middleware chain returns so auth-derived IDs are available.
 4. **SecurityHeaders & CORS**: Sets strict security headers (`X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Content-Security-Policy` with `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `Permissions-Policy`, and `Strict-Transport-Security` in prod) and enforces an explicit origin allowlist with `Access-Control-Allow-Credentials: true` and `X-CSRF-Token` in allowed headers for cookie-based auth.
 5. **IP RateLimiter**: Redis-backed atomic Lua token-bucket limiter keyed by trusted client IP (`rl:ip:<ip>`, strict on `/api/v1/auth/*` and `/invites/*`). Extracts client IP from a trusted-proxy allowlist (e.g., `X-Forwarded-For` only from known proxies), never blindly from untrusted headers. Redis unavailability fails closed with `503` on these security-critical routes.
@@ -161,7 +161,9 @@ Tessera enforces strict **transaction-local scoping**:
 
 For user-only authenticated operations that span workspaces (such as listing the user's own workspace switcher), `WithUserTx(ctx, userID, fn)` sets `app.current_user_id` and explicitly sets `app.current_workspace_id` to `''` (empty string). Policies parse the setting with `(SELECT NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)` — so an unset context evaluates safely to `NULL` and **fails closed** (returns zero rows rather than raising a cast error or leaking rows), and the scalar subquery gives the planner an opportunity to evaluate a stable input once.
 
-**Bootstrap flows:** creating a new workspace generates the workspace UUID before the transaction, uses a dedicated creation transaction with the same two local settings, inserts the `workspaces` row with that explicit UUID (no `RETURNING` read is needed before the owner membership exists), and inserts the caller's `workspace_members` owner row (policy checks `workspace_id = app.current_workspace_id`). The workspace INSERT policy checks `created_by = app.current_user_id`. Registration similarly generates the new user UUID and uses `WithUserTx(ctx, newUserID)` so the self-scoped `users` INSERT policy passes; login uses the narrow `auth_lookup_user_by_email` definer helper. This keeps every write compliant with RLS without adding bypass paths for the runtime role.
+**Workspace creation.** Generate a UUIDv7 in Go before opening the dedicated creation transaction. Set both local IDs, insert the workspace with the explicit UUID and insert the caller's owner membership. Avoid a `RETURNING` read before membership exists. The workspace policy checks `created_by = app.current_user_id` and the membership policy checks `workspace_id = app.current_workspace_id`.
+
+**Registration in Lesson 06.** The service calls `userID := uuid.NewV7()` once before opening the transaction. The Store uses that ID for both the `WithUserTx` scope and the explicit `users.id` insert. This satisfies the self-scoped INSERT policy. Return that ID after commit. Never use the incoming request ID as a user ID. Login uses the narrow `auth_lookup_user_by_email` definer helper.
 
 ### 3.4 Table RLS Classification & Edge Cases
 
@@ -697,7 +699,18 @@ CREATE TABLE activity_logs (
 
 A composite reference checks both the parent ID and its workspace. A task must point to a project in that workspace. An assignee must be a workspace member. Project visibility and eligibility for assignment are still service decisions. Column-targeted `ON DELETE SET NULL (assignee_id)` preserves the workspace key on membership removal. Equivalent targeted actions let audit rows survive project and task deletion. Global user references alone do not establish membership.
 
-> **UUID note:** `gen_random_uuid()` produces UUIDv4; the UUIDv7-looking values in §8 are illustrative only. If time-ordered UUIDv7 is preferred for index locality, generate it in Go and insert it explicitly (the `uuid` columns accept any valid UUID).
+#### UUID generation and storage
+
+Use the [Go 1.27+ standard library UUID package](https://pkg.go.dev/uuid) with `import "uuid"`. Choose the version explicitly for each purpose.
+
+| Purpose | Generation | Lifetime |
+| --- | --- | --- |
+| HTTP correlation | Accept one canonical UUIDv4 or call `uuid.NewV4()` | One request, including its response and logs |
+| New entity IDs | Call `uuid.NewV7()` in the service and pass the value explicitly to the INSERT | Stable for the lifetime of a user, workspace, invitation, project, task, comment or activity record |
+
+Use `uuid.UUID` in application code. At the Store boundary, convert a present ID to `pgtype.UUID{Bytes: id, Valid: true}` for pgx/v5 and sqlc. Check `Valid` before converting a database value back with `uuid.UUID(value.Bytes)`. Keep PostgreSQL columns typed as `uuid`. Existing UUIDv4 records remain valid. The `gen_random_uuid()` defaults shown above produce UUIDv4 when an ID is omitted, so application writes always supply the generated UUIDv7. Leave migration 001 unchanged.
+
+[UUIDv7](https://www.rfc-editor.org/rfc/rfc9562.html#section-5.7) groups new keys by generation time, which can improve index locality and exposes an approximate creation time. Keep explicit timestamps and the documented pagination tie-breakers. UUID order cannot establish commit order across replicas. Session, refresh and invitation secrets retain their separate generation rules.
 
 ### 6.3 Strategic Query Indexes
 
@@ -828,7 +841,7 @@ Tessera stores `position TEXT COLLATE "C"` using base-62 lexicographical fractio
 - **Degenerate-Growth Guard**: Repeatedly inserting cards between the exact same two neighbors eventually lengthens the key. When a newly computed `position` exceeds `32` characters, the transaction executes a single-column rebalance that assigns fresh evenly spaced keys to active tasks in that `(project_id, status)` column only.
 - **Tie-breaker**: Board queries sort by `ORDER BY position ASC, id ASC` for deterministic ordering even under rare concurrent drops.
 
-**Concurrent moves.** After membership checks, serialize board-order changes by locking the project row before the task rows. Creation, moves, archive, restore, deletion and rebalance share that order. Re-read the task and destination after acquiring the lock. Check the supplied `expected_version` against the locked task. Exclude the moving card from the ordered active column. Two supplied neighbors must still be adjacent. With one neighbor, find the other bound on the server. For a move without neighbors, append. Rebalance and recompute when adjacent keys are equal or no representable midpoint fits.
+**Concurrent moves.** After membership checks, serialize board-order changes by locking the project row before the task rows. Creation, moves, archive, restore, deletion and rebalance share that order. Re-read the task and destination after acquiring the lock. Check the supplied `expectedVersion` against the locked task. Exclude the moving card from the ordered active column. Two supplied neighbors must still be adjacent. With one neighbor, find the other bound on the server. For a move without neighbors, append. Rebalance and recompute when adjacent keys are equal or no representable midpoint fits.
 
 For PATCH, archive and restore, a stale version or changed gap returns `409 board_conflict`. A successful edit increments `version` and returns the canonical task. Rebalancing other rows changes internal positions only. Revalidate the affected columns after a move. Keep the critical section free of network calls. Revisit finer locking only if measurements warrant it.
 
@@ -872,16 +885,16 @@ sequenceDiagram
 
     Invitee->>API: GET /api/v1/invites/{rawToken}
     API->>DB: Call lookup_invite_by_token_hash(SHA-256(rawToken))
-    API-->>Invitee: 200 OK { workspace_name, workspace_slug, role, email_hint, expires_at }
+    API-->>Invitee: 200 OK { workspaceName, workspaceSlug, role, emailHint, expiresAt }
 
     Note over Invitee,API: Invitee logs in or registers with matching email
     Invitee->>API: POST /api/v1/invites/{rawToken}/accept (HttpOnly Cookie + X-CSRF-Token)
     API->>DB: Lookup by hash, validate pending/not expired/revoked/accepted & case-insensitive email match
     API->>DB: Acceptance transaction: set local IDs, lock and recheck invite, insert membership, mark accepted, log member.joined
-    API-->>Invitee: 200 OK { workspace_id, workspace_slug, role }
+    API-->>Invitee: 200 OK { workspaceId, workspaceSlug, role }
 ```
 
-> **Security Note**: Invitations verify exact case-insensitive email match between the authenticated user and `workspace_invites.email`. The invitation link is delivered only to that mailbox. An email comparison by itself does not establish ownership of a mailbox. Invite acceptance is idempotent-safe under concurrency: the invite row is row-locked and `accepted_at` is updated conditionally only while still pending, preventing double-accept races. Public preview returns a masked `email_hint` (full email stays server-side for validation) and raw tokens are never logged.
+> **Security Note**: Invitations verify exact case-insensitive email match between the authenticated user and `workspace_invites.email`. The invitation link is delivered only to that mailbox. An email comparison by itself does not establish ownership of a mailbox. Invite acceptance is idempotent-safe under concurrency: the invite row is row-locked and `accepted_at` is updated conditionally only while still pending, preventing double-accept races. Public preview returns a masked `emailHint` (full email stays server-side for validation) and raw tokens are never logged.
 
 ---
 
@@ -891,7 +904,9 @@ sequenceDiagram
 
 - **Base path** · Business routes use `/api/v1`. Mount `/healthz` and `/readyz` at the root. Neither probe requires a session.
 - **Resource identifiers**: API endpoints use **immutable UUIDs** (`{workspaceId}`, `{projectId}`, `{taskId}`, `{userId}`, `{inviteId}`, `{commentId}`) so slug renames never break client mutations or integrations. The SPA bootstraps from URL slugs via `GET /api/v1/workspaces/by-slug/{slug}` and can resolve human task keys via `GET /api/v1/workspaces/{workspaceId}/tasks/by-key/{taskKey}` (e.g., `ENG-42`).
-- **Payload casing**: Consistent `snake_case` JSON fields across all requests and responses.
+- **API names** · Use `camelCase` for request and response JSON keys at every level, including metadata, pagination (`nextCursor`, `hasMore`) and errors (`requestId`). Use the same convention for path and query parameters, such as `{workspaceId}` and `?assigneeId=…&includeArchived=true`. Validation keys match the submitted field names, so React can display `error.details.fullName` beside `fullName`.
+- **PostgreSQL and Go** · Keep PostgreSQL tables and columns in `snake_case`. Map `users.full_name` to Go `FullName` and use `json:"fullName"` on the HTTP request and response structs. Build public responses explicitly so database changes cannot expose extra fields.
+- **Values and diagnostics** · Keep status values (`in_review`), error codes (`board_conflict`) and event names (`task.status_changed`) stable. The same identifier appears in `error.requestId`, the `X-Request-Id` header and the `request_id` log field. Keep existing cookie names.
 - **Timestamps**: RFC 3339 / ISO-8601 UTC (`2026-12-22T10:30:00Z`).
 - **Pagination** · Fetch up to `limit + 1` matching rows, return at most `limit` (default 50, maximum 100) and build the next cursor from the last returned row. Each list orders by its sort field and a unique ID. Board columns use `(position, id)` ascending, activity feeds use `(created_at, id)` in their documented direction. A cursor belongs to one scope, filter and ordering. Reset it when these change. Moving rows can cross a page boundary, so refresh affected pages after a board change.
 - **Error semantics**: Validation failures use `422` with field-level `details`; role failures `403`; non-member/inaccessible-resource IDs `404`; conflict/last-owner/pending-invite cases `409`; dependency outage (e.g., Redis unavailable on session endpoints) `503` with `Retry-After`.
@@ -913,7 +928,7 @@ sequenceDiagram
 | | `POST` | `/workspaces` | Auth | Create workspace (caller becomes `owner`) |
 | | `GET` | `/workspaces/by-slug/{slug}` | Guest+ | Resolve workspace UUID from URL slug for any member, including guests |
 | | `GET` | `/workspaces/{workspaceId}` | Guest+ | Get workspace metadata & caller's role |
-| | `PATCH` | `/workspaces/{workspaceId}` | Admin+ | Update workspace name, slug, description, or `logo_url` |
+| | `PATCH` | `/workspaces/{workspaceId}` | Admin+ | Update workspace name, slug, description, or `logoUrl` |
 | | `DELETE` | `/workspaces/{workspaceId}` | Owner | Delete workspace and all tenant data |
 | **Members** | `GET` | `/workspaces/{workspaceId}/members` | Guest+ | List members visible to caller (guest: only members sharing a project) |
 | | `PATCH` | `/workspaces/{workspaceId}/members/{userId}` | Admin+ (owner target rules) | Change role between admin/member/guest; owner transitions owner-only; last-owner guarded |
@@ -921,22 +936,22 @@ sequenceDiagram
 | **Invites** | `GET` | `/workspaces/{workspaceId}/invites` | Admin+ | List pending invitations |
 | | `POST` | `/workspaces/{workspaceId}/invites` | Admin+ | Create & send email invite |
 | | `DELETE` | `/workspaces/{workspaceId}/invites/{inviteId}` | Admin+ | Revoke pending invite (sets `revoked_at`) |
-| | `GET` | `/invites/{token}` | Public | Preview invite metadata (masked `email_hint`, workspace, role, expiry; never raw tokens/member data) |
+| | `GET` | `/invites/{token}` | Public | Preview invite metadata (masked `emailHint`, workspace, role, expiry; never raw tokens/member data) |
 | | `POST` | `/invites/{token}/accept` | Auth | Atomically accept pending invite (matching email required; row-locked) |
 | **Projects** | `GET` | `/workspaces/{workspaceId}/projects` | Guest+ | List accessible projects. Optional exact `?key=ENG` filters before pagination and returns zero or one visible project in the same list envelope. |
-| | `POST` | `/workspaces/{workspaceId}/projects` | Member+ | Create project; creator auto-added to `project_members` and defaults to lead unless `lead_id` supplied |
+| | `POST` | `/workspaces/{workspaceId}/projects` | Member+ | Create project; creator auto-added to `project_members` and defaults to lead unless the request supplies `leadId` |
 | | `GET` | `/workspaces/{workspaceId}/projects/{projectId}` | Guest+ | Get project details (visibility enforced) |
 | | `PATCH` | `/workspaces/{workspaceId}/projects/{projectId}` | Lead / Admin+ | Update project name/description/visibility/status/lead; lead must be non-guest project member; key immutable |
 | | `DELETE` | `/workspaces/{workspaceId}/projects/{projectId}` | Admin+ | Permanently delete project (audit rows preserved via `SET NULL`) |
 | | `GET` | `/workspaces/{workspaceId}/projects/{projectId}/members` | Guest+ | List project members (accessible project only) |
 | | `PUT` | `/workspaces/{workspaceId}/projects/{projectId}/members/{userId}` | Lead / Admin+ | Add workspace member/guest to project (lead auto-added if absent) |
-| | `DELETE` | `/workspaces/{workspaceId}/projects/{projectId}/members/{userId}` | Lead / Admin+ | Remove user from project; clears `lead_id` if removing the lead |
+| | `DELETE` | `/workspaces/{workspaceId}/projects/{projectId}/members/{userId}` | Lead / Admin+ | Remove user from project; clears `projects.lead_id` in PostgreSQL if removing the lead |
 | **Tasks** | `GET` | `/workspaces/{workspaceId}/tasks` | Guest+ | Cross-project list (supports `assignee=me`, filters; cursor-paginated; project visibility enforced) |
-| | `GET` | `/workspaces/{workspaceId}/projects/{projectId}/tasks` | Guest+ | Paginated board/list view (`status`, `priority`, `assignee_id`, `include_archived`; per-column pagination) |
+| | `GET` | `/workspaces/{workspaceId}/projects/{projectId}/tasks` | Guest+ | Paginated board/list view (`status`, `priority`, `assigneeId`, `includeArchived`; per-column pagination) |
 | | `POST` | `/workspaces/{workspaceId}/projects/{projectId}/tasks` | Guest+ | Create task (atomic `task_seq`; guest must be in assigned project) |
 | | `GET` | `/workspaces/{workspaceId}/tasks/by-key/{taskKey}` | Guest+ | Resolve human key like `ENG-42` to task details (project visibility enforced) |
 | | `GET` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ | Get task details |
-| | `PATCH` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ (scoped) | Require `expected_version` for edits and moves. Return the updated task with its new version. |
+| | `PATCH` | `/workspaces/{workspaceId}/tasks/{taskId}` | Guest+ (scoped) | Require `expectedVersion` for edits and moves. Return the updated task with its new version. |
 | | `POST` | `/workspaces/{workspaceId}/tasks/{taskId}/archive` | Reporter (member) / Admin+ | Soft-archive task (sets `archived_at`) |
 | | `POST` | `/workspaces/{workspaceId}/tasks/{taskId}/restore` | Reporter (member) / Admin+ | Restore soft-archived task (clears `archived_at`) |
 | | `DELETE` | `/workspaces/{workspaceId}/tasks/{taskId}` | Reporter (member) / Admin+ | Permanently delete task (audit rows preserved) |
@@ -958,14 +973,14 @@ Request:
 
 ```json
 {
-  "expected_version": 7,
+  "expectedVersion": 7,
   "status": "in_review",
-  "after_task_id": "01941f90-2b3a-7c10-9a11-4f8b2c0d1e22",
-  "before_task_id": "01941f90-2b3a-7c10-9a11-8e7d6c5b4a33"
+  "afterTaskId": "01941f90-2b3a-7c10-9a11-4f8b2c0d1e22",
+  "beforeTaskId": "01941f90-2b3a-7c10-9a11-8e7d6c5b4a33"
 }
 ```
 
-> The client sends neighbor IDs (`after_task_id`, `before_task_id`) rather than raw fractional-index strings. The Go server reads neighbor positions inside the transaction, computes the midpoint safely (triggering column rebalance if needed), updates `status` + `position` + `completed_at` (stamped on entering `done`, cleared on leaving `done`), and logs `task.status_changed` when status changed. Both neighbor IDs must reference active tasks in the same project and target status; invalid/foreign/archived neighbors are rejected with `422` (or `404` if outside the caller's scope), and supplying both neighbors must satisfy `position(after) < position(before)`. For a status change with no neighbors, append to the destination. A field-only PATCH preserves order. An explicit move to the end of the same column sends both neighbor keys as JSON null. For archive and restore, include `expected_version` in the POST body. Check adjacency under the project lock.
+> The client sends neighbor IDs (`afterTaskId`, `beforeTaskId`) rather than raw fractional-index strings. The Go server reads neighbor positions inside the transaction, computes the midpoint safely (triggering column rebalance if needed), updates `status` + `position` + `completed_at` (stamped on entering `done`, cleared on leaving `done`), and logs `task.status_changed` when status changed. Both neighbor IDs must reference active tasks in the same project and target status; invalid/foreign/archived neighbors are rejected with `422` (or `404` if outside the caller's scope), and supplying both neighbors must satisfy `position(after) < position(before)`. For a status change with no neighbors, append to the destination. A field-only PATCH preserves order. An explicit move to the end of the same column sends both neighbor keys as JSON null. For archive and restore, include `expectedVersion` in the POST body. Check adjacency under the project lock.
 
 Response (`200 OK`):
 
@@ -973,8 +988,8 @@ Response (`200 OK`):
 {
   "data": {
     "id": "01941f90-2b3a-7c10-9a11-112233445566",
-    "workspace_id": "01941f80-1111-7000-8000-000000000001",
-    "project_id": "01941f85-2222-7000-8000-000000000002",
+    "workspaceId": "01941f80-1111-7000-8000-000000000001",
+    "projectId": "01941f85-2222-7000-8000-000000000002",
     "number": 42,
     "key": "ENG-42",
     "title": "Enforce transaction-local RLS context",
@@ -982,13 +997,13 @@ Response (`200 OK`):
     "priority": "high",
     "position": "a0V",
     "version": 8,
-    "assignee_id": "01941f70-3333-7000-8000-000000000003",
-    "reporter_id": "01941f70-3333-7000-8000-000000000004",
-    "due_date": "2027-01-10",
-    "completed_at": null,
-    "archived_at": null,
-    "created_at": "2026-12-20T09:15:00Z",
-    "updated_at": "2026-12-22T10:30:00Z"
+    "assigneeId": "01941f70-3333-7000-8000-000000000003",
+    "reporterId": "01941f70-3333-7000-8000-000000000004",
+    "dueDate": "2027-01-10",
+    "completedAt": null,
+    "archivedAt": null,
+    "createdAt": "2026-12-20T09:15:00Z",
+    "updatedAt": "2026-12-22T10:30:00Z"
   }
 }
 ```
@@ -1000,19 +1015,19 @@ Response (`200 OK`):
   "data": [
     {
       "id": "01941fa0-0000-7000-8000-000000000099",
-      "actor_id": "01941f70-3333-7000-8000-000000000003",
-      "entity_type": "task",
-      "entity_id": "01941f90-2b3a-7c10-9a11-112233445566",
-      "project_id": "01941f85-2222-7000-8000-000000000002",
-      "task_id": "01941f90-2b3a-7c10-9a11-112233445566",
+      "actorId": "01941f70-3333-7000-8000-000000000003",
+      "entityType": "task",
+      "entityId": "01941f90-2b3a-7c10-9a11-112233445566",
+      "projectId": "01941f85-2222-7000-8000-000000000002",
+      "taskId": "01941f90-2b3a-7c10-9a11-112233445566",
       "action": "task.status_changed",
-      "metadata": { "from": "in_progress", "to": "in_review", "task_key": "ENG-42" },
-      "created_at": "2026-12-22T10:30:00Z"
+      "metadata": { "from": "in_progress", "to": "in_review", "taskKey": "ENG-42" },
+      "createdAt": "2026-12-22T10:30:00Z"
     }
   ],
   "page": {
-    "next_cursor": "MjAyNi0xMi0yMlQxMDozMDowMFp8MDE5NDFmYTAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDk5",
-    "has_more": true
+    "nextCursor": "MjAyNi0xMi0yMlQxMDozMDowMFp8MDE5NDFmYTAtMDAwMC03MDAwLTgwMDAtMDAwMDAwMDAwMDk5",
+    "hasMore": true
   }
 }
 ```
@@ -1027,7 +1042,7 @@ The opaque cursor encodes base64url(`created_at|id`), enabling indexed seek scan
     "code": "last_owner_required",
     "message": "A workspace must retain at least one owner.",
     "details": {},
-    "request_id": "req_01JFQ8M2K7X9A3B4C5D6E7F8G9"
+    "requestId": "bb724f80-f509-42a0-aada-f96393361d32"
   }
 }
 ```
@@ -1039,7 +1054,7 @@ The opaque cursor encodes base64url(`created_at|id`), enabling indexed seek scan
 | `403 Forbidden` | Authenticated member can see resource, lacks permission for action |
 | `404 Not Found` | Resource missing, non-member workspace ID, or inaccessible private project (anti-enumeration) |
 | `409 Conflict` | Duplicate slug/project key, pending invite exists, `last_owner_required`, `sole_workspace_owner`, `board_conflict` |
-| `422 Unprocessable Entity` | Field validation error (`details` maps field name -> message); includes invalid task move neighbors |
+| `422 Unprocessable Entity` | Field validation error (`error.details` maps each API field to its message), including invalid task move neighbors |
 | `429 Too Many Requests` | Rate limit exceeded (includes `Retry-After`) |
 | `500 Internal Server Error` | Unexpected server failure (generic envelope; details/stack traces never exposed) |
 | `503 Service Unavailable` | Dependency outage (PostgreSQL/Redis readiness or session-store failure; fail-closed endpoints include `Retry-After`) |
